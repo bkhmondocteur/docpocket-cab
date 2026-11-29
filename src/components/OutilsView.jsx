@@ -42,7 +42,7 @@ import {
   CLOUD_CONFIG
 } from '../services/smsGatewayService';
 
-export default function OutilsView({
+function OutilsView({
   initialTool = 'mapa',
   onToolChange = () => {},
   currentPatient = null,
@@ -5101,3 +5101,5 @@ function DocPocketAddictoModule({ patient, onNotify }) {
     </div>
   );
 }
+
+export default React.memo(OutilsView);

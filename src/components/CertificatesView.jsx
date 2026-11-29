@@ -21,7 +21,7 @@ import {
 import CertificateModal from './CertificateModal';
 import TemplateLayoutEditorModal from './TemplateLayoutEditorModal';
 
-export default function CertificatesView({
+function CertificatesView({
   initialPatient = null,
   onOpenConsultation = null
 }) {
@@ -770,3 +770,5 @@ export default function CertificatesView({
     </div>
   );
 }
+
+export default React.memo(CertificatesView);

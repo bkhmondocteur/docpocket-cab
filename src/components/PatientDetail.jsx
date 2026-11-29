@@ -22,7 +22,7 @@ import {
   formatDoctorDisplayName
 } from '../services/practitionerService';
 
-export default function PatientDetail({ 
+function PatientDetail({ 
   patient, 
   onBack, 
   onEdit, 
@@ -1604,3 +1604,5 @@ export default function PatientDetail({
     </div>
   );
 }
+
+export default React.memo(PatientDetail);

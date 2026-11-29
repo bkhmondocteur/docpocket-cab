@@ -8,7 +8,7 @@ import {
   VILLES_LIST
 } from '../services/confreresDirectoryService';
 
-export default function DirectoryView({ patients = [], initialSelectedPatient = null }) {
+function DirectoryView({ patients = [], initialSelectedPatient = null }) {
   const [confreres, setConfreres] = useState([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
@@ -811,3 +811,5 @@ export default function DirectoryView({ patients = [], initialSelectedPatient = 
     </div>
   );
 }
+
+export default React.memo(DirectoryView);

@@ -21,7 +21,7 @@ import {
   getSmsLicenseStatus 
 } from '../services/smsLicenseService';
 
-export default function AgendaView({ 
+function AgendaView({ 
   onNewPatient,
   initialPatient = null,
   returnToConsultation = false,
@@ -1571,3 +1571,5 @@ export default function AgendaView({
     </div>
   );
 }
+
+export default React.memo(AgendaView);

@@ -22,7 +22,7 @@ import actesData from '../data/actesMedicaux.json';
 import { APCI_LIST } from '../constants/medicalConstants';
 import historicalBordereaux from '../data/historicalBordereaux.json';
 
-export default function BillingView({ initialPatient = null, initialConsultation = null, onFinished = null, isMobile: isMobileProp = undefined }) {
+function BillingView({ initialPatient = null, initialConsultation = null, onFinished = null, isMobile: isMobileProp = undefined }) {
   const [activeTab, setActiveTab] = useState('encaissement'); // 'encaissement' | 'bordereaux' | 'journal'
   const [patients, setPatients] = useState([]);
   const [selectedPatient, setSelectedPatient] = useState(initialPatient || null);
@@ -3813,3 +3813,5 @@ export default function BillingView({ initialPatient = null, initialConsultation
     </div>
   );
 }
+
+export default React.memo(BillingView);

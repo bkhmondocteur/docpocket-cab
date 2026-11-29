@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, Suspense, lazy } from 'react';
 import {
   getAllPatients,
   savePatient,
@@ -19,28 +19,56 @@ import {
   performAutoBackupNow,
   triggerImmediateAutoBackup
 } from './services/autoBackupService';
-import BackupFolderSetupModal from './components/BackupFolderSetupModal';
-import PatientMergeModal from './components/PatientMergeModal';
-import DuplicateBatchModal from './components/DuplicateBatchModal';
-import PatientModal from './components/PatientModal';
-import PatientDetail from './components/PatientDetail';
-import WaitingRoomView from './components/WaitingRoomView';
-import AgendaView from './components/AgendaView';
-import ConsultationView from './components/ConsultationView';
-import PrescriptionView from './components/PrescriptionView';
-import BillingView from './components/BillingView';
-import CertificatesView from './components/CertificatesView';
-import TemplateLayoutEditorModal from './components/TemplateLayoutEditorModal';
 import CnamDeadlineAlertBanner from './components/CnamDeadlineAlertBanner';
 import { getAllActiveCnamAlerts } from './services/cnamAlertService';
-import OutilsView from './components/OutilsView';
-import DirectoryView from './components/DirectoryView';
-import SettingsView from './components/SettingsView';
-import AboutUpdateModal from './components/AboutUpdateModal';
-import UnsettledConsultationModal from './components/UnsettledConsultationModal';
 import LicenseLockModal from './components/LicenseLockModal';
 import PinLockModal from './components/PinLockModal';
-import PractitionerSwitchModal from './components/PractitionerSwitchModal';
+
+// Chargement différé (Code-Splitting) des vues & modales lourdes pour démarrage instantané
+const PatientDetail = lazy(() => import('./components/PatientDetail'));
+const WaitingRoomView = lazy(() => import('./components/WaitingRoomView'));
+const AgendaView = lazy(() => import('./components/AgendaView'));
+const ConsultationView = lazy(() => import('./components/ConsultationView'));
+const PrescriptionView = lazy(() => import('./components/PrescriptionView'));
+const BillingView = lazy(() => import('./components/BillingView'));
+const CertificatesView = lazy(() => import('./components/CertificatesView'));
+const OutilsView = lazy(() => import('./components/OutilsView'));
+const DirectoryView = lazy(() => import('./components/DirectoryView'));
+const SettingsView = lazy(() => import('./components/SettingsView'));
+
+const BackupFolderSetupModal = lazy(() => import('./components/BackupFolderSetupModal'));
+const PatientMergeModal = lazy(() => import('./components/PatientMergeModal'));
+const DuplicateBatchModal = lazy(() => import('./components/DuplicateBatchModal'));
+const PatientModal = lazy(() => import('./components/PatientModal'));
+const TemplateLayoutEditorModal = lazy(() => import('./components/TemplateLayoutEditorModal'));
+const AboutUpdateModal = lazy(() => import('./components/AboutUpdateModal'));
+const UnsettledConsultationModal = lazy(() => import('./components/UnsettledConsultationModal'));
+const PractitionerSwitchModal = lazy(() => import('./components/PractitionerSwitchModal'));
+
+function ModuleLoadingFallback() {
+  return (
+    <div style={{
+      display: 'flex',
+      flexDirection: 'column',
+      alignItems: 'center',
+      justifyContent: 'center',
+      minHeight: '260px',
+      gap: '12px',
+      color: '#94a3b8'
+    }}>
+      <div style={{
+        width: '32px',
+        height: '32px',
+        borderRadius: '50%',
+        border: '3px solid rgba(56, 189, 248, 0.2)',
+        borderTopColor: '#003399',
+        borderRightColor: '#38bdf8',
+        animation: 'spin 0.8s linear infinite'
+      }} />
+      <span style={{ fontSize: '0.88rem', fontWeight: 500 }}>Chargement du module...</span>
+    </div>
+  );
+}
 import appLogo from './assets/logo.jpg';
 import { initTheme, getCurrentThemeId } from './services/themeService';
 import {
@@ -160,6 +188,16 @@ export default function App() {
       setActivePractitioner(currentDoc);
       setDoctorName(currentDoc.nom ? `${currentDoc.prenom || ''} ${currentDoc.nom}`.trim() : 'Hamed BEN KHALIFA');
       setSelectedPatient(null);
+      setCurrentActivePatient(null);
+      setConsultationTargetPatient(null);
+      setConsultationWaitingEntry(null);
+      setConsultationToEdit(null);
+      setPrescriptionTargetPatient(null);
+      setPrescriptionTargetConsultation(null);
+      setHasMountedConsultation(false);
+      setHasMountedPrescription(false);
+      setConsultationSessionKey(k => k + 1);
+      setPrescriptionSessionKey(k => k + 1);
       refreshPatients();
       if (action === 'switched') {
         setPractitionerToast(`Session active : ${formatDoctorDisplayName(currentDoc)} (Base isolée connectée)`);
@@ -290,6 +328,66 @@ export default function App() {
   // Patient et consultation cibles pour la facturation & quittance
   const [billingTargetPatient, setBillingTargetPatient] = useState(null);
   const [billingTargetConsultation, setBillingTargetConsultation] = useState(null);
+
+  // Persistance Keep-Alive inter-blocs pour Consultation & Ordonnance (protection des brouillons)
+  const [hasMountedConsultation, setHasMountedConsultation] = useState(false);
+  const [consultationSessionKey, setConsultationSessionKey] = useState(0);
+  const [hasMountedPrescription, setHasMountedPrescription] = useState(false);
+  const [prescriptionSessionKey, setPrescriptionSessionKey] = useState(0);
+
+  useEffect(() => {
+    if (activeTab === 'consultation') {
+      setHasMountedConsultation(true);
+    } else if (activeTab === 'prescriptions') {
+      setHasMountedPrescription(true);
+    }
+  }, [activeTab]);
+
+  // Mémorisation fluide de la position de défilement par module
+  const mainScrollRef = React.useRef(null);
+  const tabScrollPositionsRef = React.useRef({});
+
+  useEffect(() => {
+    const el = mainScrollRef.current;
+    if (!el) return;
+    const savedTop = tabScrollPositionsRef.current[activeTab] || 0;
+    const raf = requestAnimationFrame(() => {
+      if (mainScrollRef.current) {
+        mainScrollRef.current.scrollTop = savedTop;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (selectedPatient && activeTab === 'patients' && mainScrollRef.current) {
+      mainScrollRef.current.scrollTop = 0;
+    }
+  }, [selectedPatient?.id, activeTab]);
+
+  // Pré-chargement silencieux en tâche de fond des modules quotidiens après déverrouillage (mode hors-ligne PWA & fluidité)
+  useEffect(() => {
+    if (!appUnlocked || !licenseInfo?.isLicensed) return;
+    let cancelled = false;
+    const warmChunks = () => {
+      if (cancelled) return;
+      import('./components/PatientDetail').catch(() => {});
+      import('./components/ConsultationView').catch(() => {});
+      import('./components/WaitingRoomView').catch(() => {});
+      import('./components/AgendaView').catch(() => {});
+    };
+    const timer = setTimeout(() => {
+      if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(warmChunks, { timeout: 3000 });
+      } else {
+        warmChunks();
+      }
+    }, 1400);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [appUnlocked, licenseInfo?.isLicensed]);
 
   // Configuration du dossier de sauvegarde local au 1er lancement
   const [showFolderSetup, setShowFolderSetup] = useState(() => !isBackupFolderConfigured());
@@ -471,7 +569,7 @@ export default function App() {
 
   // Charger la liste des patients depuis IndexedDB (PWA offline)
   // Par défaut silent=true pour ne jamais faire clignoter ni recharger l'UI brutalement
-  const refreshPatients = async (query = '', silent = true) => {
+  const refreshPatients = async (query = '', silent = true, skipDuplicates = false) => {
     try {
       if (!silent) {
         setLoading(true);
@@ -479,9 +577,11 @@ export default function App() {
       const data = await getAllPatients(query);
       setPatients(data);
 
-      // Détecter les doublons potentiels (même identité et date de naissance)
-      const duplicates = await findDuplicatePatients();
-      setDuplicateGroups(duplicates);
+      // Détecter les doublons potentiels uniquement lors des chargements/mutations (pas à chaque frappe de recherche)
+      if (!skipDuplicates) {
+        const duplicates = await findDuplicatePatients();
+        setDuplicateGroups(duplicates);
+      }
 
       if (selectedPatient) {
         const updatedSelected = data.find(p => p.id === selectedPatient.id);
@@ -497,6 +597,103 @@ export default function App() {
       }
     }
   };
+
+  const refreshPatientsRef = React.useRef(refreshPatients);
+  refreshPatientsRef.current = refreshPatients;
+
+  const activePrescriptionMetaRef = React.useRef({ patientId: null, consultId: null, consultObj: null });
+  activePrescriptionMetaRef.current = {
+    patientId: prescriptionTargetPatient?.id ? String(prescriptionTargetPatient.id) : null,
+    consultId: prescriptionTargetConsultation?.id ? String(prescriptionTargetConsultation.id) : null,
+    consultObj: prescriptionTargetConsultation
+  };
+
+  const startConsultationSession = useCallback(({ patient = null, waitingEntry = null, consult = null } = {}) => {
+    setCurrentActivePatient(patient || null);
+    setConsultationTargetPatient(patient || null);
+    setConsultationWaitingEntry(waitingEntry || null);
+    setConsultationToEdit(consult || null);
+    setConsultationSessionKey(k => k + 1);
+    setHasMountedConsultation(true);
+    setActiveTab('consultation');
+  }, []);
+
+  const handleConsultationPatientChange = useCallback((pat) => {
+    setConsultationTargetPatient(pat);
+    setCurrentActivePatient(pat);
+    setPrescriptionTargetPatient(pat);
+    setBillingTargetPatient(pat);
+    setAppointmentTargetPatient(pat);
+  }, []);
+
+  const handleConsultationOpenPrescription = useCallback((pat, consult) => {
+    const nextPid = pat?.id ? String(pat.id) : null;
+    const nextCid = consult?.id ? String(consult.id) : null;
+    const prev = activePrescriptionMetaRef.current;
+    if (prev.patientId !== nextPid || prev.consultId !== nextCid) {
+      setPrescriptionSessionKey(k => k + 1);
+    }
+    setCurrentActivePatient(pat);
+    setPrescriptionTargetPatient(pat);
+    setPrescriptionTargetConsultation(consult);
+    setConsultationToEdit(consult);
+    setHasMountedPrescription(true);
+    setActiveTab('prescriptions');
+  }, []);
+
+  const handleConsultationOpenBilling = useCallback((pat, consult) => {
+    setCurrentActivePatient(pat);
+    setBillingTargetPatient(pat);
+    setBillingTargetConsultation(consult);
+    setConsultationToEdit(consult);
+    setActiveTab('billing');
+  }, []);
+
+  const handleConsultationOpenAppointment = useCallback((pat, consult) => {
+    setCurrentActivePatient(pat);
+    setAppointmentTargetPatient(pat);
+    setConsultationToEdit(consult);
+    setPendingConsultationReturn(consult);
+    setActiveTab('agenda');
+  }, []);
+
+  const handleConsultationRequirePayment = useCallback((unsettled) => {
+    setUnsettledConsultationState(unsettled);
+    setShowPaymentModal(true);
+    setConsultationWaitingEntry(null);
+    setConsultationToEdit(null);
+    setPendingConsultationReturn(null);
+    setAppointmentTargetPatient(null);
+    refreshPatientsRef.current();
+  }, []);
+
+  const handleConsultationFinished = useCallback(() => {
+    setHasMountedConsultation(false);
+    setConsultationSessionKey(k => k + 1);
+    setConsultationTargetPatient(null);
+    setConsultationWaitingEntry(null);
+    setConsultationToEdit(null);
+    setPendingConsultationReturn(null);
+    setAppointmentTargetPatient(null);
+    refreshPatientsRef.current();
+    setActiveTab('patients');
+  }, []);
+
+  const handlePrescriptionFinished = useCallback(() => {
+    const consultObj = activePrescriptionMetaRef.current.consultObj;
+    setHasMountedPrescription(false);
+    setPrescriptionSessionKey(k => k + 1);
+    if (consultObj) {
+      // Retour direct et fluide à la consultation active
+      setConsultationToEdit(consultObj);
+      setPrescriptionTargetConsultation(null);
+      setActiveTab('consultation');
+    } else {
+      setPrescriptionTargetPatient(null);
+      setPrescriptionTargetConsultation(null);
+      setActiveTab('patients');
+    }
+  }, []);
 
   const toggleSelectPatient = (id) => {
     setSelectedPatientIds(prev =>
@@ -525,20 +722,20 @@ export default function App() {
   useEffect(() => {
     // Premier chargement avec indicateur initial, puis mises à jour 100% discrètes et fluides
     const isFirst = !initialPatientsLoaded;
-    refreshPatients(searchQuery, !isFirst).then(() => {
+    refreshPatients(searchQuery, !isFirst, !isFirst).then(() => {
       if (isFirst) setInitialPatientsLoaded(true);
     });
   }, [searchQuery]);
 
-  const handleOpenAddModal = (preset = null) => {
+  const handleOpenAddModal = useCallback((preset = null) => {
     setEditingPatient(preset && typeof preset === 'object' && !preset.nativeEvent ? preset : null);
     setShowModal(true);
-  };
+  }, []);
 
-  const handleOpenEditModal = (patient) => {
+  const handleOpenEditModal = useCallback((patient) => {
     setEditingPatient(patient);
     setShowModal(true);
-  };
+  }, []);
 
   const handleSavePatient = async (patientData) => {
     try {
@@ -552,12 +749,8 @@ export default function App() {
       if (isNewPatient) {
         // Redirection directe vers le bloc consultation pour effectuer une nouvelle consultation
         const createdRecord = { ...patientData, id: savedId };
-        setCurrentActivePatient(createdRecord);
         setSelectedPatient(createdRecord);
-        setConsultationTargetPatient(createdRecord);
-        setConsultationWaitingEntry(null);
-        setConsultationToEdit(null); // consultation vierge prête
-        setActiveTab('consultation');
+        startConsultationSession({ patient: createdRecord });
       }
     } catch (err) {
       alert("Erreur lors de l'enregistrement du dossier patient : " + err.message);
@@ -679,9 +872,11 @@ export default function App() {
       <button
         onClick={() => {
           handleNavTabClick('consultation', () => {
-            setSelectedPatient(null);
-            setConsultationTargetPatient(null);
-            setConsultationWaitingEntry(null);
+            if (!hasMountedConsultation) {
+              setSelectedPatient(null);
+              setConsultationTargetPatient(currentActivePatient || null);
+              setConsultationWaitingEntry(null);
+            }
           }, onItemClick);
         }}
         style={{
@@ -700,8 +895,27 @@ export default function App() {
         }}
       >
         <span style={{ fontSize: '1.2rem' }}>🩺</span>
-        <div>
-          <div>Consultations</div>
+        <div style={{ flex: 1 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+            <span>Consultations</span>
+            {hasMountedConsultation && activeTab !== 'consultation' && (
+              <span style={{
+                fontSize: '0.64rem',
+                fontWeight: 700,
+                padding: '2px 7px',
+                borderRadius: '999px',
+                background: 'rgba(0, 51, 153, 0.55)',
+                border: '1px solid rgba(56, 189, 248, 0.45)',
+                color: '#38bdf8',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px'
+              }}>
+                <span className="draft-pulse-dot" style={{ width: '5px', height: '5px', borderRadius: '50%', background: '#38bdf8' }} />
+                En cours
+              </span>
+            )}
+          </div>
           <div style={{ fontSize: '0.7rem', color: '#64748b' }}>Examen clinique & Constantes</div>
         </div>
       </button>
@@ -710,6 +924,10 @@ export default function App() {
         onClick={() => {
           handleNavTabClick('prescriptions', () => {
             if (currentActivePatient) {
+              if (activePrescriptionMetaRef.current.patientId && activePrescriptionMetaRef.current.patientId !== String(currentActivePatient.id)) {
+                setPrescriptionTargetConsultation(null);
+                setPrescriptionSessionKey(k => k + 1);
+              }
               setPrescriptionTargetPatient(currentActivePatient);
             }
           }, onItemClick);
@@ -730,8 +948,27 @@ export default function App() {
         }}
       >
         <span style={{ fontSize: '1.2rem' }}>💊</span>
-        <div>
-          <div>Prescriptions & DCI</div>
+        <div style={{ flex: 1 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+            <span>Prescriptions & DCI</span>
+            {hasMountedPrescription && activeTab !== 'prescriptions' && (
+              <span style={{
+                fontSize: '0.64rem',
+                fontWeight: 700,
+                padding: '2px 7px',
+                borderRadius: '999px',
+                background: 'rgba(0, 51, 153, 0.55)',
+                border: '1px solid rgba(56, 189, 248, 0.45)',
+                color: '#38bdf8',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px'
+              }}>
+                <span className="draft-pulse-dot" style={{ width: '5px', height: '5px', borderRadius: '50%', background: '#38bdf8' }} />
+                En cours
+              </span>
+            )}
+          </div>
           <div style={{ fontSize: '0.7rem', color: '#64748b' }}>Ordonnances & Base Médocs</div>
         </div>
       </button>
@@ -1763,6 +2000,10 @@ export default function App() {
 
         {/* Corps avec défilement fluide et marge basse pour la barre mobile */}
         <div
+          ref={mainScrollRef}
+          onScroll={(e) => {
+            tabScrollPositionsRef.current[activeTab] = e.currentTarget.scrollTop;
+          }}
           className="scroll-touch"
           style={{
             flex: 1,
@@ -1772,6 +2013,7 @@ export default function App() {
               : '24px 28px'
           }}
         >
+          <Suspense fallback={<ModuleLoadingFallback />}>
           {activeTab === 'patients' && (
             selectedPatient ? (
               <PatientDetail
@@ -1781,34 +2023,18 @@ export default function App() {
                 onDelete={handleDeletePatient}
                 onAddToWaitingRoom={handleAddPatientToWaiting}
                 onNewConsultation={(pat) => {
-                  setCurrentActivePatient(pat);
-                  setConsultationTargetPatient(pat);
-                  setConsultationWaitingEntry(null);
-                  setConsultationToEdit(null);
-                  setActiveTab('consultation');
+                  startConsultationSession({ patient: pat });
                 }}
                 onOpenConsultation={(pat, consult) => {
-                  setCurrentActivePatient(pat);
-                  setConsultationTargetPatient(pat);
-                  setConsultationWaitingEntry(null);
-                  setConsultationToEdit(consult);
-                  setActiveTab('consultation');
+                  startConsultationSession({ patient: pat, consult });
                 }}
                 onNewPrescription={(pat) => {
                   // Redirige vers une consultation car l'ordonnance doit être rattachée à la consultation
-                  setCurrentActivePatient(pat);
-                  setConsultationTargetPatient(pat);
-                  setConsultationWaitingEntry(null);
-                  setConsultationToEdit(null);
-                  setActiveTab('consultation');
+                  startConsultationSession({ patient: pat });
                 }}
                 onNewInvoice={(pat) => {
                   // Redirige vers une consultation car la quittance doit être rattachée à la consultation
-                  setCurrentActivePatient(pat);
-                  setConsultationTargetPatient(pat);
-                  setConsultationWaitingEntry(null);
-                  setConsultationToEdit(null);
-                  setActiveTab('consultation');
+                  startConsultationSession({ patient: pat });
                 }}
                 onMerge={(pat) => {
                   setMergeModalData({
@@ -2699,10 +2925,7 @@ export default function App() {
             <WaitingRoomView 
               onStartConsultation={(entry) => {
                 const pat = patients.find(p => String(p.id) === String(entry.patientId));
-                setCurrentActivePatient(pat || null);
-                setConsultationTargetPatient(pat || null);
-                setConsultationWaitingEntry(entry);
-                setActiveTab('consultation');
+                startConsultationSession({ patient: pat || null, waitingEntry: entry });
               }} 
               onNewPatient={handleOpenAddModal}
             />
@@ -2729,77 +2952,38 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'consultation' && (
-            <ConsultationView 
-              initialPatient={consultationTargetPatient || currentActivePatient}
-              waitingEntry={consultationWaitingEntry}
-              consultationToEdit={consultationToEdit}
-              onPatientChange={(pat) => {
-                setCurrentActivePatient(pat);
-                setPrescriptionTargetPatient(pat);
-                setBillingTargetPatient(pat);
-                setAppointmentTargetPatient(pat);
-              }}
-              onOpenPrescription={(pat, consult) => {
-                setCurrentActivePatient(pat);
-                setPrescriptionTargetPatient(pat);
-                setPrescriptionTargetConsultation(consult);
-                setConsultationToEdit(consult);
-                setActiveTab('prescriptions');
-              }}
-              onOpenBilling={(pat, consult) => {
-                setCurrentActivePatient(pat);
-                setBillingTargetPatient(pat);
-                setBillingTargetConsultation(consult);
-                setConsultationToEdit(consult);
-                setActiveTab('billing');
-              }}
-              onOpenAppointment={(pat, consult) => {
-                setCurrentActivePatient(pat);
-                setAppointmentTargetPatient(pat);
-                setConsultationToEdit(consult);
-                setPendingConsultationReturn(consult);
-                setActiveTab('agenda');
-              }}
-              onRequirePayment={(unsettled) => {
-                setUnsettledConsultationState(unsettled);
-                setShowPaymentModal(true);
-                setConsultationTargetPatient(null);
-                setConsultationWaitingEntry(null);
-                setConsultationToEdit(null);
-                setPendingConsultationReturn(null);
-                setAppointmentTargetPatient(null);
-                refreshPatients();
-              }}
-              onFinished={() => {
-                setConsultationTargetPatient(null);
-                setConsultationWaitingEntry(null);
-                setConsultationToEdit(null);
-                setPendingConsultationReturn(null);
-                setAppointmentTargetPatient(null);
-                refreshPatients();
-                setActiveTab('patients');
-              }}
-            />
+          {hasMountedConsultation && (
+            <div
+              className={activeTab === 'consultation' ? 'module-panel-enter' : ''}
+              style={{ display: activeTab === 'consultation' ? 'block' : 'none' }}
+            >
+              <ConsultationView
+                key={consultationSessionKey}
+                initialPatient={consultationTargetPatient}
+                waitingEntry={consultationWaitingEntry}
+                consultationToEdit={consultationToEdit}
+                onPatientChange={handleConsultationPatientChange}
+                onOpenPrescription={handleConsultationOpenPrescription}
+                onOpenBilling={handleConsultationOpenBilling}
+                onOpenAppointment={handleConsultationOpenAppointment}
+                onRequirePayment={handleConsultationRequirePayment}
+                onFinished={handleConsultationFinished}
+              />
+            </div>
           )}
 
-          {activeTab === 'prescriptions' && (
-            <PrescriptionView
-              initialPatient={prescriptionTargetPatient || currentActivePatient}
-              initialConsultation={prescriptionTargetConsultation}
-              onFinished={() => {
-                if (prescriptionTargetConsultation) {
-                  // Retour direct et fluide à la consultation active
-                  setConsultationToEdit(prescriptionTargetConsultation);
-                  setPrescriptionTargetConsultation(null);
-                  setActiveTab('consultation');
-                } else {
-                  setPrescriptionTargetPatient(null);
-                  setPrescriptionTargetConsultation(null);
-                  setActiveTab('patients');
-                }
-              }}
-            />
+          {hasMountedPrescription && (
+            <div
+              className={activeTab === 'prescriptions' ? 'module-panel-enter' : ''}
+              style={{ display: activeTab === 'prescriptions' ? 'block' : 'none' }}
+            >
+              <PrescriptionView
+                key={prescriptionSessionKey}
+                initialPatient={prescriptionTargetPatient || currentActivePatient}
+                initialConsultation={prescriptionTargetConsultation}
+                onFinished={handlePrescriptionFinished}
+              />
+            </div>
           )}
 
           {activeTab === 'certificates' && (
@@ -2807,8 +2991,7 @@ export default function App() {
               initialPatient={selectedPatient || currentActivePatient}
               onOpenConsultation={(patient) => {
                 setSelectedPatient(patient);
-                setCurrentActivePatient(patient);
-                setActiveTab('consultation');
+                startConsultationSession({ patient });
               }}
             />
           )}
@@ -2840,9 +3023,7 @@ export default function App() {
               currentPatient={currentActivePatient}
               allPatients={patients}
               onOpenConsultation={(pat) => {
-                setCurrentActivePatient(pat);
-                setConsultationTargetPatient(pat);
-                setActiveTab('consultation');
+                startConsultationSession({ patient: pat });
               }}
             />
           )}
@@ -2860,6 +3041,7 @@ export default function App() {
               onDataRestored={() => refreshPatients()}
             />
           )}
+          </Suspense>
         </div>
 
         {/* Barre de Navigation Inférieure Mobile (iOS / Android Bottom Bar) */}
@@ -2946,8 +3128,14 @@ export default function App() {
             </button>
 
             <button
-              onClick={() => handleNavTabClick('consultation')}
+              onClick={() => handleNavTabClick('consultation', () => {
+                if (!hasMountedConsultation) {
+                  setConsultationTargetPatient(currentActivePatient || null);
+                  setConsultationWaitingEntry(null);
+                }
+              })}
               style={{
+                position: 'relative',
                 flex: 1,
                 display: 'flex',
                 flexDirection: 'column',
@@ -2962,7 +3150,24 @@ export default function App() {
                 transition: 'color 0.15s ease'
               }}
             >
-              <span style={{ fontSize: '1.25rem', lineHeight: 1 }}>🩺</span>
+              <span style={{ position: 'relative', fontSize: '1.25rem', lineHeight: 1 }}>
+                🩺
+                {hasMountedConsultation && activeTab !== 'consultation' && (
+                  <span
+                    className="draft-pulse-dot"
+                    style={{
+                      position: 'absolute',
+                      top: '-2px',
+                      right: '-6px',
+                      width: '7px',
+                      height: '7px',
+                      borderRadius: '50%',
+                      background: '#38bdf8',
+                      boxShadow: '0 0 6px #38bdf8'
+                    }}
+                  />
+                )}
+              </span>
               <span style={{ fontSize: '0.7rem', fontWeight: activeTab === 'consultation' ? 700 : 500 }}>Consult</span>
             </button>
 
@@ -2992,6 +3197,7 @@ export default function App() {
 
       {/* Modal Ajout / Modification Patient */}
       {/* Modal Ajout / Modification Patient avec Détection Anti-Doublon Active */}
+      <Suspense fallback={null}>
       {showModal && (
         <PatientModal
           patient={editingPatient}
@@ -3002,11 +3208,7 @@ export default function App() {
             setShowModal(false);
             setEditingPatient(null);
             setSelectedPatient(foundPatient);
-            setCurrentActivePatient(foundPatient);
-            setConsultationTargetPatient(foundPatient);
-            setConsultationWaitingEntry(null);
-            setConsultationToEdit(null);
-            setActiveTab('consultation');
+            startConsultationSession({ patient: foundPatient });
           }}
         />
       )}
@@ -3075,6 +3277,7 @@ export default function App() {
           }}
         />
       )}
+      </Suspense>
 
       {/* Rappel Flottant Permanent si consultation en attente de règlement */}
       {unsettledConsultation && !showPaymentModal && (
@@ -3118,16 +3321,29 @@ export default function App() {
       )}
 
       {/* Modal Multi-Praticiens : Gestion & Bascule de Médecin */}
-      <PractitionerSwitchModal
-        isOpen={showPractitionerModal}
-        onClose={() => setShowPractitionerModal(false)}
-        onPractitionerSwitched={(newDoc) => {
-          setActivePractitioner(newDoc);
-          setDoctorName(newDoc.nom ? `${newDoc.prenom || ''} ${newDoc.nom}`.trim() : 'Hamed BEN KHALIFA');
-          setSelectedPatient(null);
-          refreshPatients();
-        }}
-      />
+      <Suspense fallback={null}>
+      {showPractitionerModal && (
+        <PractitionerSwitchModal
+          isOpen={showPractitionerModal}
+          onClose={() => setShowPractitionerModal(false)}
+          onPractitionerSwitched={(newDoc) => {
+            setActivePractitioner(newDoc);
+            setDoctorName(newDoc.nom ? `${newDoc.prenom || ''} ${newDoc.nom}`.trim() : 'Hamed BEN KHALIFA');
+            setSelectedPatient(null);
+            setCurrentActivePatient(null);
+            setConsultationTargetPatient(null);
+            setConsultationWaitingEntry(null);
+            setConsultationToEdit(null);
+            setPrescriptionTargetPatient(null);
+            setPrescriptionTargetConsultation(null);
+            setHasMountedConsultation(false);
+            setHasMountedPrescription(false);
+            setConsultationSessionKey(k => k + 1);
+            setPrescriptionSessionKey(k => k + 1);
+            refreshPatients();
+          }}
+        />
+      )}
 
       {/* Modal Éditeur de Mise en page et Modèles (Ordonnances & Certificats) */}
       {showTemplateEditor && (
@@ -3140,10 +3356,13 @@ export default function App() {
       )}
 
       {/* Modal À propos & Recherche de Mises à jour Logicielles */}
-      <AboutUpdateModal
-        isOpen={showAboutModal}
-        onClose={() => setShowAboutModal(false)}
-      />
+      {showAboutModal && (
+        <AboutUpdateModal
+          isOpen={showAboutModal}
+          onClose={() => setShowAboutModal(false)}
+        />
+      )}
+      </Suspense>
     </div>
   );
 }

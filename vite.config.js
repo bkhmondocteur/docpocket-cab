@@ -160,6 +160,37 @@ function docpocketBridgePlugin() {
 export default defineConfig({
   base: './',
   plugins: [react(), docpocketBridgePlugin()],
+  build: {
+    chunkSizeWarningLimit: 1000,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'vendor-react',
+              test: /node_modules[\\/](react|react-dom|scheduler)/,
+              priority: 30
+            },
+            {
+              name: 'vendor-sql',
+              test: /node_modules[\\/]sql\.js/,
+              priority: 25
+            },
+            {
+              name: 'data-medicaments',
+              test: /src[\\/]data[\\/](medicaments|interactions|examens)/,
+              priority: 20
+            },
+            {
+              name: 'data-cnam-archives',
+              test: /src[\\/]data[\\/]historicalBordereaux/,
+              priority: 20
+            }
+          ]
+        }
+      }
+    }
+  },
   preview: {
     host: true,
     port: 5173,

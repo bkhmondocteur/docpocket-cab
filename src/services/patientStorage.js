@@ -1,5 +1,4 @@
 // IndexedDB Storage Adapter complet pour PWA / Mode Hors-Ligne
-import historicalBordereaux from '../data/historicalBordereaux.json';
 import { getActiveDBName, getActivePractitionerId, getActivePractitioner } from './practitionerService';
 
 const DB_VERSION = 7; // Montée de version pour Certificats & Attestations Médicales (Bloc 6)
@@ -12,6 +11,300 @@ const STORE_PRESCRIPTIONS = 'prescriptions';
 const STORE_INVOICES = 'invoices';
 const STORE_BORDEREAUX = 'cnam_bordereaux';
 const STORE_CERTIFICATES = 'certificates';
+
+// ==============================================================
+// CACHE MÉMOIRE L1 RÉACTIF & HELPERS INDEXES INDEXEDDB
+// Cloisonné strictement par base praticien (activeDbName)
+// ==============================================================
+const l1Cache = {
+  dbName: null,
+  patients: null,
+  patientsById: null,
+  consultations: null,
+  consultationsByPatient: new Map(),
+  prescriptions: null,
+  prescriptionsByPatient: new Map(),
+  invoices: null,
+  invoicesByPatient: new Map(),
+  certificates: null,
+  certificatesByPatient: new Map(),
+  bordereaux: null,
+  appointments: null,
+  appointmentsByDate: new Map(),
+  waitingByDate: new Map(),
+  inflight: {
+    patients: null,
+    consultations: null,
+    prescriptions: null,
+    invoices: null,
+    certificates: null,
+    bordereaux: null,
+    appointments: null
+  },
+  versions: {
+    patients: 0,
+    consultations: 0,
+    prescriptions: 0,
+    invoices: 0,
+    certificates: 0,
+    bordereaux: 0,
+    appointments: 0,
+    waiting: 0
+  }
+};
+
+function resetAllCaches(newDbName = getActiveDBName()) {
+  l1Cache.dbName = newDbName;
+  l1Cache.patients = null;
+  l1Cache.patientsById = null;
+  l1Cache.consultations = null;
+  l1Cache.consultationsByPatient.clear();
+  l1Cache.prescriptions = null;
+  l1Cache.prescriptionsByPatient.clear();
+  l1Cache.invoices = null;
+  l1Cache.invoicesByPatient.clear();
+  l1Cache.certificates = null;
+  l1Cache.certificatesByPatient.clear();
+  l1Cache.bordereaux = null;
+  l1Cache.appointments = null;
+  l1Cache.appointmentsByDate.clear();
+  l1Cache.waitingByDate.clear();
+  for (const k of Object.keys(l1Cache.inflight)) {
+    l1Cache.inflight[k] = null;
+  }
+  for (const k of Object.keys(l1Cache.versions)) {
+    l1Cache.versions[k]++;
+  }
+}
+
+function ensureCacheContext() {
+  const activeDb = getActiveDBName();
+  if (l1Cache.dbName !== activeDb) {
+    resetAllCaches(activeDb);
+  }
+}
+
+function invalidateCacheScope(scope = 'all') {
+  ensureCacheContext();
+  switch (scope) {
+    case 'patients':
+      l1Cache.patients = null;
+      l1Cache.patientsById = null;
+      l1Cache.inflight.patients = null;
+      l1Cache.versions.patients++;
+      break;
+    case 'consultations':
+      l1Cache.consultations = null;
+      l1Cache.consultationsByPatient.clear();
+      l1Cache.inflight.consultations = null;
+      l1Cache.versions.consultations++;
+      break;
+    case 'prescriptions':
+      l1Cache.prescriptions = null;
+      l1Cache.prescriptionsByPatient.clear();
+      l1Cache.inflight.prescriptions = null;
+      l1Cache.versions.prescriptions++;
+      break;
+    case 'invoices':
+      l1Cache.invoices = null;
+      l1Cache.invoicesByPatient.clear();
+      l1Cache.inflight.invoices = null;
+      l1Cache.versions.invoices++;
+      break;
+    case 'certificates':
+      l1Cache.certificates = null;
+      l1Cache.certificatesByPatient.clear();
+      l1Cache.inflight.certificates = null;
+      l1Cache.versions.certificates++;
+      break;
+    case 'bordereaux':
+      l1Cache.bordereaux = null;
+      l1Cache.inflight.bordereaux = null;
+      l1Cache.versions.bordereaux++;
+      break;
+    case 'appointments':
+      l1Cache.appointments = null;
+      l1Cache.appointmentsByDate.clear();
+      l1Cache.inflight.appointments = null;
+      l1Cache.versions.appointments++;
+      break;
+    case 'waiting':
+      l1Cache.waitingByDate.clear();
+      l1Cache.versions.waiting++;
+      break;
+    case 'all':
+    default:
+      resetAllCaches(getActiveDBName());
+      break;
+  }
+}
+
+export function clearStorageCache() {
+  resetAllCaches(getActiveDBName());
+}
+
+/**
+ * Interroge un objectStore via son index 'patientId' en gérant de manière transparente
+ * les clés historiques Number et String sans balayage complet de la table.
+ */
+function queryStoreByPatientId(store, patientId) {
+  return new Promise((resolve, reject) => {
+    if (patientId === undefined || patientId === null || patientId === '') {
+      resolve([]);
+      return;
+    }
+
+    if (!store.indexNames || !store.indexNames.contains('patientId')) {
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const pid = String(patientId);
+        resolve((req.result || []).filter(item => String(item.patientId) === pid));
+      };
+      req.onerror = () => reject(req.error);
+      return;
+    }
+
+    const index = store.index('patientId');
+    const strKey = String(patientId);
+    const numKey = Number(patientId);
+    const hasDistinctNumKey = !Number.isNaN(numKey) && String(numKey) === strKey.trim();
+
+    if (!hasDistinctNumKey) {
+      const req = index.getAll(strKey);
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+      return;
+    }
+
+    let strResults = null;
+    let numResults = null;
+    let settled = false;
+
+    const tryFinish = () => {
+      if (settled || strResults === null || numResults === null) return;
+      settled = true;
+      if (numResults.length === 0) return resolve(strResults);
+      if (strResults.length === 0) return resolve(numResults);
+      const merged = new Map();
+      for (const item of numResults) merged.set(item.id, item);
+      for (const item of strResults) merged.set(item.id, item);
+      resolve(Array.from(merged.values()));
+    };
+
+    const reqStr = index.getAll(strKey);
+    reqStr.onsuccess = () => { strResults = reqStr.result || []; tryFinish(); };
+    reqStr.onerror = () => { if (!settled) { settled = true; reject(reqStr.error); } };
+
+    const reqNum = index.getAll(numKey);
+    reqNum.onsuccess = () => { numResults = reqNum.result || []; tryFinish(); };
+    reqNum.onerror = () => { if (!settled) { settled = true; reject(reqNum.error); } };
+  });
+}
+
+function queryStoreByIndexKey(store, indexName, keyValue, fallbackFilter) {
+  return new Promise((resolve, reject) => {
+    if (store.indexNames && store.indexNames.contains(indexName)) {
+      const req = store.index(indexName).getAll(keyValue);
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+      return;
+    }
+    const req = store.getAll();
+    req.onsuccess = () => {
+      const all = req.result || [];
+      resolve(fallbackFilter ? all.filter(fallbackFilter) : all);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function getAllCachedStore({ storeName, cacheKey, sortFn = null, checkExists = false }) {
+  ensureCacheContext();
+  if (l1Cache[cacheKey]) {
+    return [...l1Cache[cacheKey]];
+  }
+  if (l1Cache.inflight[cacheKey]) {
+    const list = await l1Cache.inflight[cacheKey];
+    return [...list];
+  }
+
+  const capturedDb = l1Cache.dbName;
+  const capturedVersion = l1Cache.versions[cacheKey];
+
+  const promise = (async () => {
+    const db = await openDB();
+    if (checkExists && !db.objectStoreNames.contains(storeName)) {
+      return [];
+    }
+    const list = await new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const store = tx.objectStore(storeName);
+      const req = store.getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+    if (sortFn) list.sort(sortFn);
+    if (l1Cache.dbName === capturedDb && l1Cache.versions[cacheKey] === capturedVersion) {
+      l1Cache[cacheKey] = list;
+    }
+    return list;
+  })();
+
+  l1Cache.inflight[cacheKey] = promise;
+  try {
+    const result = await promise;
+    return [...result];
+  } finally {
+    if (l1Cache.inflight[cacheKey] === promise) {
+      l1Cache.inflight[cacheKey] = null;
+    }
+  }
+}
+
+async function getByPatientCachedStore({
+  storeName,
+  cacheKey,
+  byPatientMap,
+  patientId,
+  sortFn = null,
+  filterFn = null,
+  checkExists = false
+}) {
+  ensureCacheContext();
+  const pid = String(patientId);
+
+  if (l1Cache[cacheKey]) {
+    const filtered = l1Cache[cacheKey].filter(item => String(item.patientId) === pid && (!filterFn || filterFn(item)));
+    if (sortFn) filtered.sort(sortFn);
+    return filtered;
+  }
+
+  if (byPatientMap.has(pid)) {
+    return [...byPatientMap.get(pid)];
+  }
+
+  const capturedDb = l1Cache.dbName;
+  const capturedVersion = l1Cache.versions[cacheKey];
+  const db = await openDB();
+
+  if (checkExists && !db.objectStoreNames.contains(storeName)) {
+    return [];
+  }
+
+  const rawList = await new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const store = tx.objectStore(storeName);
+    queryStoreByPatientId(store, patientId).then(resolve, reject);
+  });
+
+  const filtered = filterFn ? rawList.filter(filterFn) : rawList;
+  if (sortFn) filtered.sort(sortFn);
+
+  if (l1Cache.dbName === capturedDb && l1Cache.versions[cacheKey] === capturedVersion) {
+    byPatientMap.set(pid, filtered);
+  }
+  return [...filtered];
+}
 
 // ==============================================================
 // SYSTÈME DE NOTIFICATION DES MODIFICATIONS (AUTO-BACKUP HOOK)
@@ -28,7 +321,37 @@ export function onDataChange(listener) {
   return () => dataChangeListeners.delete(listener);
 }
 
+function invalidateCacheForAction(action) {
+  if (!action) {
+    invalidateCacheScope('all');
+    return;
+  }
+  if (action.includes('patient') && action !== 'merge_patients' && action !== 'patient_bundle_merged') {
+    invalidateCacheScope('patients');
+  } else if (action.includes('waiting')) {
+    invalidateCacheScope('waiting');
+  } else if (action.includes('appointment')) {
+    invalidateCacheScope('appointments');
+  } else if (action.includes('consultation')) {
+    invalidateCacheScope('consultations');
+    invalidateCacheScope('patients');
+  } else if (action.includes('prescription')) {
+    invalidateCacheScope('prescriptions');
+  } else if (action.includes('invoice')) {
+    invalidateCacheScope('invoices');
+    if (action === 'delete_invoice') invalidateCacheScope('bordereaux');
+  } else if (action.includes('bordereau')) {
+    invalidateCacheScope('bordereaux');
+    invalidateCacheScope('invoices');
+  } else if (action.includes('certificate')) {
+    invalidateCacheScope('certificates');
+  } else if (!action.includes('document')) {
+    invalidateCacheScope('all');
+  }
+}
+
 export function notifyDataChanged(action, details = {}) {
+  invalidateCacheForAction(action);
   if (isSyncImporting) return; // Mode silencieux haute performance pendant la synchronisation par lots
   try {
     localStorage.setItem('docpocket_last_local_write', String(Date.now()));
@@ -263,47 +586,98 @@ export function matchPatientFreeSearch(p, search) {
 // -------------------------------------------------------------
 // PATIENTS CRUD
 // -------------------------------------------------------------
-export async function getAllPatients(search = '') {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_PATIENTS, 'readwrite');
-    const store = tx.objectStore(STORE_PATIENTS);
-    const request = store.getAll();
+const DEMO_PATIENT_NUMFCHS = ['F-2026-001', 'F-2026-002', 'F-2026-003'];
+const DEMO_PATIENT_NAMES = ['BEN SALAH MOHAMED', 'TRABELSI FATMA', 'GHARBI YASSINE'];
 
-    request.onsuccess = async () => {
-      let rawPatients = request.result || [];
+export async function getAllPatients(search = '') {
+  ensureCacheContext();
+
+  if (l1Cache.patients) {
+    if (search.trim() !== '') {
+      return l1Cache.patients.filter(p => matchPatientFreeSearch(p, search));
+    }
+    return [...l1Cache.patients];
+  }
+
+  let promise = l1Cache.inflight.patients;
+  if (!promise) {
+    const capturedDb = l1Cache.dbName;
+    const capturedVersion = l1Cache.versions.patients;
+
+    promise = (async () => {
+      const db = await openDB();
+      let rawPatients = await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_PATIENTS, 'readonly');
+        const store = tx.objectStore(STORE_PATIENTS);
+        const request = store.getAll();
+        request.onsuccess = () => resolve(request.result || []);
+        request.onerror = () => reject(request.error);
+      });
 
       // Purge automatique de tout dossier fictif résiduel
-      const demoNumfchs = ['F-2026-001', 'F-2026-002', 'F-2026-003'];
-      const demoNames = ['BEN SALAH MOHAMED', 'TRABELSI FATMA', 'GHARBI YASSINE'];
-      const hasDemo = rawPatients.some(p => demoNumfchs.includes(p.numfch) || demoNames.includes((p.fullname || '').trim().toUpperCase()));
-      if (hasDemo) {
-        rawPatients.filter(p => demoNumfchs.includes(p.numfch) || demoNames.includes((p.fullname || '').trim().toUpperCase())).forEach(p => {
-          if (p.id) store.delete(p.id);
-        });
-        rawPatients = rawPatients.filter(p => !demoNumfchs.includes(p.numfch) && !demoNames.includes((p.fullname || '').trim().toUpperCase()));
+      const isDemoPatient = (p) =>
+        DEMO_PATIENT_NUMFCHS.includes(p.numfch) ||
+        DEMO_PATIENT_NAMES.includes((p.fullname || '').trim().toUpperCase());
+
+      if (rawPatients.some(isDemoPatient)) {
+        const demoIds = rawPatients.filter(isDemoPatient).map(p => p.id).filter(Boolean);
+        if (demoIds.length > 0) {
+          await new Promise((resolve) => {
+            const wTx = db.transaction(STORE_PATIENTS, 'readwrite');
+            const wStore = wTx.objectStore(STORE_PATIENTS);
+            demoIds.forEach(id => wStore.delete(id));
+            wTx.oncomplete = () => resolve();
+            wTx.onerror = () => resolve();
+          });
+        }
+        rawPatients = rawPatients.filter(p => !isDemoPatient(p));
       }
 
       if (!rawPatients || rawPatients.length === 0) {
-        return resolve([]);
+        if (l1Cache.dbName === capturedDb && l1Cache.versions.patients === capturedVersion) {
+          l1Cache.patients = [];
+          l1Cache.patientsById = new Map();
+        }
+        return [];
       }
 
       // Assainir tous les dossiers patients (séparation civilité et état civil)
-      let patients = rawPatients.map(sanitizePatientRecord);
-
-      if (search.trim() !== '') {
-        patients = patients.filter(p => matchPatientFreeSearch(p, search));
-      }
-
+      const patients = rawPatients.map(sanitizePatientRecord);
       patients.sort((a, b) => (a.nom || '').localeCompare(b.nom || ''));
-      resolve(patients);
-    };
 
-    request.onerror = () => reject(request.error);
-  });
+      if (l1Cache.dbName === capturedDb && l1Cache.versions.patients === capturedVersion) {
+        l1Cache.patients = patients;
+        l1Cache.patientsById = new Map(patients.map(p => [String(p.id), p]));
+      }
+      return patients;
+    })();
+
+    l1Cache.inflight.patients = promise;
+  }
+
+  let patients;
+  try {
+    patients = await promise;
+  } finally {
+    if (l1Cache.inflight.patients === promise) {
+      l1Cache.inflight.patients = null;
+    }
+  }
+
+  if (search.trim() !== '') {
+    return patients.filter(p => matchPatientFreeSearch(p, search));
+  }
+  return [...patients];
 }
 
 export async function getPatientById(id) {
+  if (id === undefined || id === null || id === '') return null;
+  ensureCacheContext();
+  if (l1Cache.patientsById) {
+    const cached = l1Cache.patientsById.get(String(id));
+    return cached ? { ...cached } : null;
+  }
+
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_PATIENTS, 'readonly');
@@ -353,6 +727,8 @@ export async function clearDemoDataIfPresent() {
         tx.oncomplete = () => res();
         tx.onerror = () => rej(tx.error);
       });
+      invalidateCacheScope('patients');
+      invalidateCacheScope('invoices');
       return true;
     }
   } catch (err) {
@@ -725,22 +1101,31 @@ export async function mergeMultipleDuplicateGroups(groupsToMerge = [], onProgres
 // SALLE D'ATTENTE (WAITING ROOM)
 // -------------------------------------------------------------
 export async function getTodayWaitingList(targetDate = null) {
+  ensureCacheContext();
   const dateStr = targetDate || new Date().toISOString().split('T')[0];
+
+  if (l1Cache.waitingByDate.has(dateStr)) {
+    return [...l1Cache.waitingByDate.get(dateStr)];
+  }
+
+  const capturedDb = l1Cache.dbName;
+  const capturedVersion = l1Cache.versions.waiting;
   const db = await openDB();
-  return new Promise((resolve, reject) => {
+
+  const todayList = await new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_WAITING, 'readonly');
     const store = tx.objectStore(STORE_WAITING);
-    const request = store.getAll();
-
-    request.onsuccess = () => {
-      const all = request.result || [];
-      const todayList = all.filter(item => item.date === dateStr);
-      todayList.sort((a, b) => (a.order || 0) - (b.order || 0));
-      resolve(todayList);
-    };
-
-    request.onerror = () => reject(request.error);
+    queryStoreByIndexKey(store, 'date', dateStr, item => item.date === dateStr)
+      .then((list) => {
+        const sorted = [...list].sort((a, b) => (a.order || 0) - (b.order || 0));
+        resolve(sorted);
+      }, reject);
   });
+
+  if (l1Cache.dbName === capturedDb && l1Cache.versions.waiting === capturedVersion) {
+    l1Cache.waitingByDate.set(dateStr, todayList);
+  }
+  return [...todayList];
 }
 
 export async function addToWaitingRoom(patient, motif = '', isUrgent = false) {
@@ -829,22 +1214,40 @@ export async function removeFromWaitingRoom(id) {
 // BLOC 2 : AGENDA & RENDEZ-VOUS
 // -------------------------------------------------------------
 export async function getAppointments(targetDate = null) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_AGENDA, 'readonly');
-    const store = tx.objectStore(STORE_AGENDA);
-    const request = store.getAll();
+  ensureCacheContext();
+  const sortByTime = (a, b) => (a.rdvTime || '').localeCompare(b.rdvTime || '');
 
-    request.onsuccess = () => {
-      let appointments = request.result || [];
-      if (targetDate) {
-        appointments = appointments.filter(a => a.rdvDate === targetDate);
-      }
-      appointments.sort((a, b) => (a.rdvTime || '').localeCompare(b.rdvTime || ''));
-      resolve(appointments);
-    };
+  if (targetDate) {
+    if (l1Cache.appointments) {
+      return l1Cache.appointments.filter(a => a.rdvDate === targetDate);
+    }
+    if (l1Cache.appointmentsByDate.has(targetDate)) {
+      return [...l1Cache.appointmentsByDate.get(targetDate)];
+    }
 
-    request.onerror = () => reject(request.error);
+    const capturedDb = l1Cache.dbName;
+    const capturedVersion = l1Cache.versions.appointments;
+    const db = await openDB();
+    const list = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_AGENDA, 'readonly');
+      const store = tx.objectStore(STORE_AGENDA);
+      queryStoreByIndexKey(store, 'rdvDate', targetDate, a => a.rdvDate === targetDate)
+        .then(res => {
+          const sorted = [...res].sort(sortByTime);
+          resolve(sorted);
+        }, reject);
+    });
+
+    if (l1Cache.dbName === capturedDb && l1Cache.versions.appointments === capturedVersion) {
+      l1Cache.appointmentsByDate.set(targetDate, list);
+    }
+    return [...list];
+  }
+
+  return getAllCachedStore({
+    storeName: STORE_AGENDA,
+    cacheKey: 'appointments',
+    sortFn: sortByTime
   });
 }
 
@@ -896,38 +1299,23 @@ export async function deleteAppointment(id) {
 // -------------------------------------------------------------
 // BLOC 3 : CONSULTATIONS MÉDICALES & CONSTANTES
 // -------------------------------------------------------------
+const sortByDateDesc = (a, b) => new Date(b.date || 0) - new Date(a.date || 0);
+
 export async function getAllConsultations() {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_CONSULTATIONS, 'readonly');
-    const store = tx.objectStore(STORE_CONSULTATIONS);
-    const request = store.getAll();
-
-    request.onsuccess = () => {
-      const list = request.result || [];
-      list.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
-      resolve(list);
-    };
-
-    request.onerror = () => reject(request.error);
+  return getAllCachedStore({
+    storeName: STORE_CONSULTATIONS,
+    cacheKey: 'consultations',
+    sortFn: sortByDateDesc
   });
 }
 
 export async function getConsultationsByPatient(patientId) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_CONSULTATIONS, 'readonly');
-    const store = tx.objectStore(STORE_CONSULTATIONS);
-    const request = store.getAll();
-
-    request.onsuccess = () => {
-      const all = request.result || [];
-      const filtered = all.filter(c => String(c.patientId) === String(patientId));
-      filtered.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
-      resolve(filtered);
-    };
-
-    request.onerror = () => reject(request.error);
+  return getByPatientCachedStore({
+    storeName: STORE_CONSULTATIONS,
+    cacheKey: 'consultations',
+    byPatientMap: l1Cache.consultationsByPatient,
+    patientId,
+    sortFn: sortByDateDesc
   });
 }
 
@@ -966,6 +1354,9 @@ export async function saveConsultation(consultation) {
             pStore.put(pat);
           }
         };
+        pTx.oncomplete = () => {
+          invalidateCacheScope('patients');
+        };
       } catch (e) {
         console.warn("Mise à jour dernière visite patient:", e);
       }
@@ -999,36 +1390,20 @@ export async function deleteConsultationById(id) {
 // ==========================================
 
 export async function getAllPrescriptions() {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_PRESCRIPTIONS, 'readonly');
-    const store = tx.objectStore(STORE_PRESCRIPTIONS);
-    const request = store.getAll();
-
-    request.onsuccess = () => {
-      const list = request.result || [];
-      list.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
-      resolve(list);
-    };
-    request.onerror = () => reject(request.error);
+  return getAllCachedStore({
+    storeName: STORE_PRESCRIPTIONS,
+    cacheKey: 'prescriptions',
+    sortFn: sortByDateDesc
   });
 }
 
 export async function getPrescriptionsByPatient(patientId) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_PRESCRIPTIONS, 'readonly');
-    const store = tx.objectStore(STORE_PRESCRIPTIONS);
-    const request = store.getAll();
-
-    request.onsuccess = () => {
-      const all = request.result || [];
-      const filtered = all.filter(p => String(p.patientId) === String(patientId));
-      filtered.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
-      resolve(filtered);
-    };
-
-    request.onerror = () => reject(request.error);
+  return getByPatientCachedStore({
+    storeName: STORE_PRESCRIPTIONS,
+    cacheKey: 'prescriptions',
+    byPatientMap: l1Cache.prescriptionsByPatient,
+    patientId,
+    sortFn: sortByDateDesc
   });
 }
 
@@ -1158,35 +1533,77 @@ export function clearPersonalFinancialArchive() {
   notifyDataChanged('invoices', { action: 'clear_archive' });
 }
 
+const DEMO_INVOICE_NAMES = ['BEN SALAH MOHAMED', 'TRABELSI FATMA', 'GHARBI YASSINE'];
+const DEMO_INVOICE_NUMS = ['FAC-2026-001', 'FAC-2026-002', 'FAC-2026-003'];
+const isRealInvoice = (inv) =>
+  !DEMO_INVOICE_NUMS.includes(inv.numFacture) &&
+  !DEMO_INVOICE_NAMES.includes((inv.patientName || '').trim().toUpperCase());
+
 export async function getAllInvoices() {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_INVOICES, 'readwrite');
-    const store = tx.objectStore(STORE_INVOICES);
-    const getAllRequest = store.getAll();
+  ensureCacheContext();
 
-    getAllRequest.onsuccess = () => {
-      let list = getAllRequest.result || [];
-      const demoNames = ['BEN SALAH MOHAMED', 'TRABELSI FATMA', 'GHARBI YASSINE'];
-      const demoNumFacs = ['FAC-2026-001', 'FAC-2026-002', 'FAC-2026-003'];
-      const hasDemo = list.some(inv => demoNumFacs.includes(inv.numFacture) || demoNames.includes((inv.patientName || '').trim().toUpperCase()));
-      if (hasDemo) {
-        list.filter(inv => demoNumFacs.includes(inv.numFacture) || demoNames.includes((inv.patientName || '').trim().toUpperCase())).forEach(inv => {
-          if (inv.id) store.delete(inv.id);
+  if (l1Cache.invoices) {
+    return [...l1Cache.invoices];
+  }
+  if (l1Cache.inflight.invoices) {
+    const list = await l1Cache.inflight.invoices;
+    return [...list];
+  }
+
+  const capturedDb = l1Cache.dbName;
+  const capturedVersion = l1Cache.versions.invoices;
+
+  const promise = (async () => {
+    const db = await openDB();
+    let list = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_INVOICES, 'readonly');
+      const store = tx.objectStore(STORE_INVOICES);
+      const getAllRequest = store.getAll();
+      getAllRequest.onsuccess = () => resolve(getAllRequest.result || []);
+      getAllRequest.onerror = () => reject(getAllRequest.error);
+    });
+
+    if (list.some(inv => !isRealInvoice(inv))) {
+      const demoIds = list.filter(inv => !isRealInvoice(inv)).map(inv => inv.id).filter(Boolean);
+      if (demoIds.length > 0) {
+        await new Promise((resolve) => {
+          const wTx = db.transaction(STORE_INVOICES, 'readwrite');
+          const wStore = wTx.objectStore(STORE_INVOICES);
+          demoIds.forEach(id => wStore.delete(id));
+          wTx.oncomplete = () => resolve();
+          wTx.onerror = () => resolve();
         });
-        list = list.filter(inv => !demoNumFacs.includes(inv.numFacture) && !demoNames.includes((inv.patientName || '').trim().toUpperCase()));
       }
+      list = list.filter(isRealInvoice);
+    }
 
-      list.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
-      resolve(list);
-    };
-    getAllRequest.onerror = () => reject(getAllRequest.error);
-  });
+    list.sort(sortByDateDesc);
+    if (l1Cache.dbName === capturedDb && l1Cache.versions.invoices === capturedVersion) {
+      l1Cache.invoices = list;
+    }
+    return list;
+  })();
+
+  l1Cache.inflight.invoices = promise;
+  try {
+    const result = await promise;
+    return [...result];
+  } finally {
+    if (l1Cache.inflight.invoices === promise) {
+      l1Cache.inflight.invoices = null;
+    }
+  }
 }
 
 export async function getInvoicesByPatient(patientId) {
-  const all = await getAllInvoices();
-  return all.filter(inv => String(inv.patientId) === String(patientId));
+  return getByPatientCachedStore({
+    storeName: STORE_INVOICES,
+    cacheKey: 'invoices',
+    byPatientMap: l1Cache.invoicesByPatient,
+    patientId,
+    sortFn: sortByDateDesc,
+    filterFn: isRealInvoice
+  });
 }
 
 export async function getPendingCnamInvoices() {
@@ -1294,9 +1711,16 @@ async function getInvoicesCount() {
 // STORE BORDEREAUX CNAM TIERS-PAYANT (Bloc 5)
 // ==============================================================
 
-const INITIAL_BORDEREAUX = Array.isArray(historicalBordereaux) && historicalBordereaux.length > 0 
-  ? historicalBordereaux 
-  : [];
+async function loadHistoricalBordereaux() {
+  try {
+    const mod = await import('../data/historicalBordereaux.json');
+    const data = mod?.default ?? mod;
+    return Array.isArray(data) ? data : [];
+  } catch (e) {
+    console.warn("Chargement différé bordereaux historiques:", e);
+    return [];
+  }
+}
 
 export function parseCnamBordereauTxt(content, fileName = 'medecins.txt') {
   const lines = content.split(/\r?\n/).filter(l => l.trim().length > 0);
@@ -1388,58 +1812,92 @@ export function parseCnamBordereauTxt(content, fileName = 'medecins.txt') {
 }
 
 export async function getAllBordereaux() {
-  try {
-    const db = await openDB();
-    const storedList = await new Promise((resolve) => {
-      const tx = db.transaction(STORE_BORDEREAUX, 'readonly');
-      const req = tx.objectStore(STORE_BORDEREAUX).getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => resolve([]);
-    });
+  ensureCacheContext();
 
-    const isPrimary = getActivePractitionerId() === 'primary';
-    const hasDemo = storedList.some(b => b.medecinNom === 'Dr. MEDECIN Cabinet');
+  if (l1Cache.bordereaux) {
+    return [...l1Cache.bordereaux];
+  }
+  if (l1Cache.inflight.bordereaux) {
+    const cached = await l1Cache.inflight.bordereaux;
+    return [...cached];
+  }
 
-    // Pour le praticien principal ('primary' / Dr. Hamed BEN KHALIFA), injecter les 35 archives historiques si la base est neuve
-    if (isPrimary && (storedList.length < 5 || hasDemo)) {
-      const cleanExisting = storedList.filter(b => b.medecinNom !== 'Dr. MEDECIN Cabinet');
-      const existingNums = new Set(cleanExisting.map(b => b.numBordereau));
-      const toAddList = [];
+  const capturedDb = l1Cache.dbName;
+  const capturedVersion = l1Cache.versions.bordereaux;
 
-      (INITIAL_BORDEREAUX || []).forEach(hb => {
-        if (!existingNums.has(hb.numBordereau)) {
-          const item = { ...hb };
-          delete item.id;
-          toAddList.push(item);
-        }
+  const promise = (async () => {
+    try {
+      const db = await openDB();
+      const storedList = await new Promise((resolve) => {
+        const tx = db.transaction(STORE_BORDEREAUX, 'readonly');
+        const req = tx.objectStore(STORE_BORDEREAUX).getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => resolve([]);
       });
 
-      // Écriture asynchrone sécurisée dans IndexedDB
-      if (toAddList.length > 0 || hasDemo) {
-        setTimeout(async () => {
-          try {
-            const writeTx = db.transaction(STORE_BORDEREAUX, 'readwrite');
-            const writeStore = writeTx.objectStore(STORE_BORDEREAUX);
-            storedList.filter(b => b.medecinNom === 'Dr. MEDECIN Cabinet').forEach(b => {
-              if (b.id) writeStore.delete(b.id);
-            });
-            toAddList.forEach(item => writeStore.add(item));
-          } catch (err) {
-            console.warn("Écriture en tâche de fond des bordereaux:", err);
+      const isPrimary = getActivePractitionerId() === 'primary';
+      const hasDemo = storedList.some(b => b.medecinNom === 'Dr. MEDECIN Cabinet');
+
+      // Pour le praticien principal ('primary' / Dr. Hamed BEN KHALIFA), injecter les 35 archives historiques si la base est neuve
+      if (isPrimary && (storedList.length < 5 || hasDemo)) {
+        const historicalList = await loadHistoricalBordereaux();
+        const cleanExisting = storedList.filter(b => b.medecinNom !== 'Dr. MEDECIN Cabinet');
+        const existingNums = new Set(cleanExisting.map(b => b.numBordereau));
+        const toAddList = [];
+
+        historicalList.forEach(hb => {
+          if (!existingNums.has(hb.numBordereau)) {
+            const item = { ...hb };
+            delete item.id;
+            toAddList.push(item);
           }
-        }, 10);
+        });
+
+        // Écriture asynchrone sécurisée dans IndexedDB
+        if (toAddList.length > 0 || hasDemo) {
+          setTimeout(async () => {
+            try {
+              const writeTx = db.transaction(STORE_BORDEREAUX, 'readwrite');
+              const writeStore = writeTx.objectStore(STORE_BORDEREAUX);
+              storedList.filter(b => b.medecinNom === 'Dr. MEDECIN Cabinet').forEach(b => {
+                if (b.id) writeStore.delete(b.id);
+              });
+              toAddList.forEach(item => writeStore.add(item));
+              writeTx.oncomplete = () => invalidateCacheScope('bordereaux');
+            } catch (err) {
+              console.warn("Écriture en tâche de fond des bordereaux:", err);
+            }
+          }, 10);
+        }
+
+        const merged = [...cleanExisting, ...toAddList];
+        merged.sort((a, b) => new Date(b.dateCreation || 0) - new Date(a.dateCreation || 0));
+        const result = merged.length > 0 ? merged : historicalList;
+        if (l1Cache.dbName === capturedDb && l1Cache.versions.bordereaux === capturedVersion) {
+          l1Cache.bordereaux = result;
+        }
+        return result;
       }
 
-      const merged = [...cleanExisting, ...toAddList];
-      merged.sort((a, b) => new Date(b.dateCreation || 0) - new Date(a.dateCreation || 0));
-      return merged.length > 0 ? merged : (INITIAL_BORDEREAUX || []);
+      storedList.sort((a, b) => new Date(b.dateCreation || 0) - new Date(a.dateCreation || 0));
+      if (l1Cache.dbName === capturedDb && l1Cache.versions.bordereaux === capturedVersion) {
+        l1Cache.bordereaux = storedList;
+      }
+      return storedList;
+    } catch (err) {
+      console.error("Erreur getAllBordereaux:", err);
+      return getActivePractitionerId() === 'primary' ? await loadHistoricalBordereaux() : [];
     }
+  })();
 
-    storedList.sort((a, b) => new Date(b.dateCreation || 0) - new Date(a.dateCreation || 0));
-    return storedList;
-  } catch (err) {
-    console.error("Erreur getAllBordereaux:", err);
-    return getActivePractitionerId() === 'primary' ? (INITIAL_BORDEREAUX || []) : [];
+  l1Cache.inflight.bordereaux = promise;
+  try {
+    const res = await promise;
+    return [...res];
+  } finally {
+    if (l1Cache.inflight.bordereaux === promise) {
+      l1Cache.inflight.bordereaux = null;
+    }
   }
 }
 
@@ -1583,39 +2041,24 @@ export function clearUnsettledConsultation() {
 // ==============================================================
 // GESTION DES CERTIFICATS & ATTESTATIONS MÉDICALES (BLOC 6)
 // ==============================================================
+const sortCertsDesc = (a, b) => new Date(b.date || b.createdAt) - new Date(a.date || a.createdAt);
+
 export async function getAllCertificates() {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    if (!db.objectStoreNames.contains(STORE_CERTIFICATES)) {
-      resolve([]);
-      return;
-    }
-    const tx = db.transaction(STORE_CERTIFICATES, 'readonly');
-    const store = tx.objectStore(STORE_CERTIFICATES);
-    const req = store.getAll();
-    req.onsuccess = () => resolve(req.result || []);
-    req.onerror = () => reject(req.error);
+  return getAllCachedStore({
+    storeName: STORE_CERTIFICATES,
+    cacheKey: 'certificates',
+    checkExists: true
   });
 }
 
 export async function getCertificatesByPatient(patientId) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    if (!db.objectStoreNames.contains(STORE_CERTIFICATES)) {
-      resolve([]);
-      return;
-    }
-    const tx = db.transaction(STORE_CERTIFICATES, 'readonly');
-    const store = tx.objectStore(STORE_CERTIFICATES);
-    const req = store.getAll();
-    req.onsuccess = () => {
-      const all = req.result || [];
-      const pid = String(patientId);
-      const filtered = all.filter(c => String(c.patientId) === pid);
-      filtered.sort((a, b) => new Date(b.date || b.createdAt) - new Date(a.date || a.createdAt));
-      resolve(filtered);
-    };
-    req.onerror = () => reject(req.error);
+  return getByPatientCachedStore({
+    storeName: STORE_CERTIFICATES,
+    cacheKey: 'certificates',
+    byPatientMap: l1Cache.certificatesByPatient,
+    patientId,
+    sortFn: sortCertsDesc,
+    checkExists: true
   });
 }
 

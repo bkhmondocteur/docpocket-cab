@@ -7,7 +7,7 @@ import {
   getAllPatients 
 } from '../services/patientStorage';
 
-export default function WaitingRoomView({ onStartConsultation, onNewPatient }) {
+function WaitingRoomView({ onStartConsultation, onNewPatient }) {
   const [waitingList, setWaitingList] = useState([]);
   const [patients, setPatients] = useState([]);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -765,3 +765,5 @@ export default function WaitingRoomView({ onStartConsultation, onNewPatient }) {
     </div>
   );
 }
+
+export default React.memo(WaitingRoomView);

@@ -18,7 +18,7 @@ import { getPrescriptionSettings } from '../services/prescriptionSettingsService
 import { APCI_LIST } from '../constants/medicalConstants';
 import TemplateLayoutEditorModal from './TemplateLayoutEditorModal';
 
-export default function PrescriptionView({
+function PrescriptionView({
   initialPatient = null,
   initialConsultation = null,
   onFinished = null
@@ -81,12 +81,11 @@ export default function PrescriptionView({
 
   // Synchronisation dynamique si un patient est transmis depuis Consultation ou Dossier
   useEffect(() => {
-    if (initialPatient) {
+    if (initialPatient && String(initialPatient.id) !== String(selectedPatientId)) {
       setSelectedPatient(initialPatient);
       setSelectedPatientId(String(initialPatient.id));
       setNumCarnet(initialPatient.cnamid || '');
       setSelectedApci(initialPatient.apci || (APCI_LIST[0]?.code || '001'));
-      loadPatientHistory(initialPatient.id);
       if (initialPatient.apci) {
         setPrintFormat('cnam_apci');
       } else if (initialPatient.cnamid) {
@@ -103,28 +102,36 @@ export default function PrescriptionView({
     }
   }, [initialConsultation]);
 
-  // Détection du patient
+  // Détection du patient lors du choix manuel ou de l'arrivée de la liste
   useEffect(() => {
-    if (selectedPatientId) {
-      const found = patients.find(p => String(p.id) === String(selectedPatientId));
-      setSelectedPatient(found || null);
-      if (found) {
-        setNumCarnet(found.cnamid || '');
-        setSelectedApci(found.apci || (APCI_LIST[0]?.code || '001'));
-        if (found.apci) {
-          setPrintFormat('cnam_apci');
-        } else if (found.cnamid) {
-          setPrintFormat('cnam_mo');
-        } else {
-          setPrintFormat('normale');
-        }
-      }
-      loadPatientHistory(selectedPatientId);
-    } else {
+    if (!selectedPatientId) {
       setSelectedPatient(null);
       setPatientPrescriptions([]);
+      return;
+    }
+    const found = patients.find(p => String(p.id) === String(selectedPatientId));
+    if (found) {
+      setSelectedPatient(found);
+      setNumCarnet(found.cnamid || '');
+      setSelectedApci(found.apci || (APCI_LIST[0]?.code || '001'));
+      if (found.apci) {
+        setPrintFormat('cnam_apci');
+      } else if (found.cnamid) {
+        setPrintFormat('cnam_mo');
+      } else {
+        setPrintFormat('normale');
+      }
+    } else if (patients.length > 0 && (!initialPatient || String(initialPatient.id) !== String(selectedPatientId))) {
+      setSelectedPatient(null);
     }
   }, [selectedPatientId, patients]);
+
+  // Chargement unique de l'historique d'ordonnances par patient
+  useEffect(() => {
+    if (selectedPatientId) {
+      loadPatientHistory(selectedPatientId);
+    }
+  }, [selectedPatientId]);
 
   // Mode 1 : Recherche instantanée dès la saisie
   useEffect(() => {
@@ -1746,3 +1753,5 @@ export default function PrescriptionView({
     </div>
   );
 }
+
+export default React.memo(PrescriptionView);

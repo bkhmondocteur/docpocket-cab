@@ -86,7 +86,7 @@ import BackupFolderSetupModal from './BackupFolderSetupModal';
 import { CURRENT_APP_INFO, checkForAppUpdates } from '../services/updateService';
 import appLogo from '../assets/logo.jpg';
 
-export default function SettingsView({ initialTab = 'backup', onDataRestored = () => {} }) {
+function SettingsView({ initialTab = 'backup', onDataRestored = () => {} }) {
   const [activeTab, setActiveTab] = useState(initialTab); // 'backup' | 'sync' | 'license' | 'practitioners' | 'themes'
 
   useEffect(() => {
@@ -4153,3 +4153,5 @@ export default function SettingsView({ initialTab = 'backup', onDataRestored = (
     </div>
   );
 }
+
+export default React.memo(SettingsView);

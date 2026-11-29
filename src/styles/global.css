@@ -1,4 +1,5 @@
 :root {
+  --brand-medical-blue: #003399;
   --primary-color: #0284c7;
   --secondary-color: #0369a1;
   --accent-color: #38bdf8;
@@ -124,8 +125,18 @@ input[type="number"] {
 
 /* Animations fluides */
 @keyframes fadeIn {
-  from { opacity: 0; transform: translateY(6px); }
+  from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes pulseSoft {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.85); }
 }
 
 @keyframes slideInLeft {
@@ -138,16 +149,32 @@ input[type="number"] {
   to { transform: translateY(0); }
 }
 
-.animate-fade-in {
-  animation: fadeIn 0.25s ease-out forwards;
+.animate-fade-in,
+.module-panel-enter {
+  animation: fadeIn 0.16s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.draft-pulse-dot {
+  animation: pulseSoft 1.8s ease-in-out infinite;
 }
 
 .animate-slide-left {
-  animation: slideInLeft 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: slideInLeft 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-slide-up {
-  animation: slideUp 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: slideUp 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-in,
+  .module-panel-enter,
+  .animate-slide-left,
+  .animate-slide-up,
+  .draft-pulse-dot {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 
 /* Grilles et Conteneurs Réactifs (Desktop, Mac, Android, iPhone) */

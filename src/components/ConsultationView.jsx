@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { 
   getAllPatients, 
-  getAllConsultations, 
+  getConsultationsByPatient, 
   saveConsultation, 
   updateWaitingStatus,
   checkConsultationHasInvoice,
-  setUnsettledConsultation
+  setUnsettledConsultation,
+  onDataChange
 } from '../services/patientStorage';
 import { generateConsultationReport } from '../services/reportGenerator';
 import { generateMedicalRestCertificate } from '../services/certificateReportGenerator';
@@ -22,7 +23,7 @@ import CertificateModal from './CertificateModal';
 import ExamPrescriptionModal from './ExamPrescriptionModal';
 import TemplateLayoutEditorModal from './TemplateLayoutEditorModal';
 
-export default function ConsultationView({ 
+function ConsultationView({ 
   initialPatient = null, 
   waitingEntry = null, 
   consultationToEdit = null, 
@@ -154,15 +155,31 @@ export default function ConsultationView({
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (initialPatient) {
+    if (initialPatient && String(initialPatient.id) !== String(selectedPatientId)) {
       setSelectedPatientId(String(initialPatient.id));
       setSelectedPatient(initialPatient);
-      if (onPatientChange) onPatientChange(initialPatient);
     }
   }, [initialPatient]);
 
   useEffect(() => {
     loadPatientsAndHistory();
+  }, [selectedPatientId]);
+
+  // Maintenir l'historique à jour en arrière-plan si une consultation est supprimée/synchronisée depuis un autre onglet
+  useEffect(() => {
+    if (!selectedPatientId) return;
+    return onDataChange((evt) => {
+      if (
+        evt.action === 'delete_consultation' ||
+        evt.action === 'bridge_sync_complete' ||
+        evt.action === 'restore_complete' ||
+        evt.action === 'patient_bundle_merged'
+      ) {
+        getConsultationsByPatient(selectedPatientId)
+          .then(list => setConsultationsHistory(list))
+          .catch(() => {});
+      }
+    });
   }, [selectedPatientId]);
 
   const loadPatientsAndHistory = async () => {
@@ -173,20 +190,27 @@ export default function ConsultationView({
       if (selectedPatientId) {
         const found = allP.find(p => String(p.id) === String(selectedPatientId));
         setSelectedPatient(found || null);
-        if (found && onPatientChange) {
+        if (found && onPatientChange && String(initialPatient?.id) !== String(found.id)) {
           onPatientChange(found);
         }
         if (found && !consultationToEdit) {
-          setFormData(prev => ({
-            ...prev,
-            patientId: String(found.id),
-            patientName: `${found.nom} ${found.prenom}`,
-            isApci: Boolean(found.apci)
-          }));
+          const nextPid = String(found.id);
+          const nextName = `${found.nom} ${found.prenom}`;
+          const nextApci = Boolean(found.apci);
+          setFormData(prev => {
+            if (prev.patientId === nextPid && prev.patientName === nextName && prev.isApci === nextApci) {
+              return prev;
+            }
+            return {
+              ...prev,
+              patientId: nextPid,
+              patientName: nextName,
+              isApci: nextApci
+            };
+          });
         }
 
-        const allC = await getAllConsultations();
-        const patientConsults = allC.filter(c => String(c.patientId) === String(selectedPatientId));
+        const patientConsults = await getConsultationsByPatient(selectedPatientId);
         setConsultationsHistory(patientConsults);
       } else {
         setSelectedPatient(null);
@@ -1702,3 +1726,5 @@ export default function ConsultationView({
     </div>
   );
 }
+
+export default React.memo(ConsultationView);
