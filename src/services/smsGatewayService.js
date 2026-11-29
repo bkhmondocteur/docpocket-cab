@@ -7,12 +7,13 @@
 import { isSmsRdvActivated, getSmsLicenseStatus, activateSmsLicense, deactivateSmsLicense } from './smsLicenseService.js';
 import { getActivePractitioner } from './practitionerService.js';
 
-// Configuration officielle du projet Cloud DocPocket SMS RDV
+// Configuration officielle du projet Cloud DocPocket SMS RDV (Stockage Realtime Database via API Vercel)
 export const CLOUD_CONFIG = {
   projectId: 'docpocket-rdv',
-  apiKey: 'AIzaSyBHfojIB8BfwbJpbpwLJMm2RhGKmUnS8M4',
+  apiBase: 'https://docpocket-sms-rdv.vercel.app/api',
   cronUrl: 'https://docpocket-sms-rdv.vercel.app/api/cron',
-  firestoreBase: 'https://firestore.googleapis.com/v1/projects/docpocket-rdv/databases/(default)/documents',
+  appointmentsUrl: 'https://docpocket-sms-rdv.vercel.app/api/appointments',
+  licensesUrl: 'https://docpocket-sms-rdv.vercel.app/api/licenses',
   defaultDoctorId: 'hamed_ben_khalifa',
   defaultDoctorName: 'Hamed BEN KHALIFA'
 };
@@ -88,48 +89,40 @@ export async function fetchDoctorDeviceStatus(forceRefresh = false) {
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 5000);
-
-    let data = null;
-    const directUrl = `${CLOUD_CONFIG.firestoreBase}/devices/${encodeURIComponent(target.doctorId)}?key=${CLOUD_CONFIG.apiKey}`;
-    const res = await fetch(directUrl, { signal: controller.signal });
-
-    if (res.ok) {
-      data = await res.json();
-    } else {
-      // Fallback : lister devices et trouver le profil correspondant
-      const listRes = await fetch(`${CLOUD_CONFIG.firestoreBase}/devices?pageSize=50&key=${CLOUD_CONFIG.apiKey}`, { signal: controller.signal });
-      if (listRes.ok) {
-        const listJson = await listRes.json();
-        const docs = listJson.documents || [];
-        data = docs.find(d => d.name.endsWith('/' + target.doctorId))
-          || docs.find(d => cleanDoctorId(d.fields?.doctorName?.stringValue || '') === target.doctorId)
-          || docs[0]
-          || null;
-      }
-    }
+    const res = await fetch(CLOUD_CONFIG.licensesUrl, { signal: controller.signal });
     clearTimeout(timeoutId);
 
-    if (!data || !data.fields) {
-      throw new Error('Aucun appareil enregistré dans Firestore');
+    if (!res.ok) {
+      throw new Error(`Erreur API licenses: HTTP ${res.status}`);
     }
 
-    const fields = data.fields || {};
-    const resolvedName = cleanDoctorDisplayName(fields.doctorName?.stringValue || target.doctorName);
-    const resolvedId = cleanDoctorId(fields.doctorId?.stringValue || resolvedName);
-    const isLicensed = fields.isLicensed?.booleanValue !== false && fields.licenseActive?.booleanValue !== false;
+    const json = await res.json();
+    const doctors = json.doctors || [];
+    const doc = doctors.find(d => d.doctorId === target.doctorId || d.docId === target.doctorId)
+      || doctors.find(d => cleanDoctorId(d.doctorName || '') === target.doctorId)
+      || doctors[0]
+      || null;
+
+    if (!doc) {
+      throw new Error('Aucun appareil enregistré dans le Cloud RTDB');
+    }
+
+    const resolvedName = cleanDoctorDisplayName(doc.doctorName || target.doctorName);
+    const resolvedId = cleanDoctorId(doc.doctorId || resolvedName);
+    const isLicensed = doc.isLicensed !== false;
 
     const status = {
       connected: true,
       doctorName: resolvedName,
       doctorId: resolvedId,
-      deviceModel: fields.deviceModel?.stringValue || 'Android Smartphone',
-      androidVersion: fields.androidVersion?.stringValue || 'Android',
-      fcmToken: fields.fcmToken?.stringValue || '',
+      deviceModel: doc.deviceModel || 'Android Smartphone',
+      androidVersion: doc.androidVersion || 'Android',
+      fcmToken: doc.fcmToken || '',
       isLicensed,
       licenseActive: isLicensed,
-      licenseKey: fields.licenseKey?.stringValue || '',
-      licenseActivatedAt: fields.licenseActivatedAt?.integerValue ? Number(fields.licenseActivatedAt.integerValue) : null,
-      lastUpdated: fields.lastUpdated?.integerValue ? Number(fields.lastUpdated.integerValue) : Date.now(),
+      licenseKey: doc.licenseKey || '',
+      licenseActivatedAt: doc.licenseActivatedAt || null,
+      lastUpdated: doc.lastUpdated || Date.now(),
       fetchedAt: Date.now()
     };
 
@@ -209,21 +202,15 @@ export async function broadcastLicenseToCloud(doctorName, key) {
   try {
     const cleanName = cleanDoctorDisplayName(doctorName);
     const doctorId = cleanDoctorId(cleanName);
-    const url = `${CLOUD_CONFIG.firestoreBase}/devices/${encodeURIComponent(doctorId)}?updateMask.fieldPaths=doctorId&updateMask.fieldPaths=doctorName&updateMask.fieldPaths=isLicensed&updateMask.fieldPaths=licenseActive&updateMask.fieldPaths=licenseKey&updateMask.fieldPaths=licenseActivatedAt&key=${CLOUD_CONFIG.apiKey}`;
-    const payload = {
-      fields: {
-        doctorId: { stringValue: doctorId },
-        doctorName: { stringValue: cleanName },
-        isLicensed: { booleanValue: true },
-        licenseActive: { booleanValue: true },
-        licenseKey: { stringValue: key || 'DPSMS-PRO-2026' },
-        licenseActivatedAt: { integerValue: String(Date.now()) }
-      }
-    };
-    await fetch(url, {
-      method: 'PATCH',
+    await fetch(CLOUD_CONFIG.licensesUrl, {
+      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
+      body: JSON.stringify({
+        action: 'activate',
+        docId: doctorId,
+        doctorName: cleanName,
+        licenseKey: key || 'DPSMS-PRO-2026'
+      })
     });
     return { success: true };
   } catch (e) {
@@ -232,98 +219,60 @@ export async function broadcastLicenseToCloud(doctorName, key) {
 }
 
 /**
- * Récupère les rendez-vous en direct depuis la base Cloud Firestore docpocket-rdv
+ * Récupère les rendez-vous en direct depuis Firebase Realtime Database via l'API Vercel (0 lecture Firestore)
  */
 export async function fetchCloudAppointments() {
   try {
-    const url = `${CLOUD_CONFIG.firestoreBase}/rendezvous?key=${CLOUD_CONFIG.apiKey}`;
+    const target = getTargetDoctorProfile();
+    const url = `${CLOUD_CONFIG.appointmentsUrl}?doctorId=${encodeURIComponent(target.doctorId)}`;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 5000);
     const res = await fetch(url, { signal: controller.signal });
     clearTimeout(timeoutId);
 
     if (!res.ok) {
-      throw new Error(`Erreur récupération Firestore: HTTP ${res.status}`);
+      throw new Error(`Erreur récupération RTDB: HTTP ${res.status}`);
     }
 
     const json = await res.json();
-    const docs = json.documents || [];
-
-    return docs.map(doc => {
-      const fields = doc.fields || {};
-      const docPath = doc.name || '';
-      const docId = docPath.split('/').pop();
-
-      return {
-        id: docId,
-        docPath,
-        localId: fields.localId?.integerValue ? Number(fields.localId.integerValue) : 0,
-        nomPatient: fields.nomPatient?.stringValue || 'Patient',
-        telephone: fields.telephone?.stringValue || '',
-        dateRdv: fields.dateRdv?.stringValue || '',
-        heureRdv: fields.heureRdv?.stringValue || '',
-        texteSms: fields.texteSms?.stringValue || '',
-        smsEnvoye: fields.smsEnvoye?.booleanValue === true,
-        sentAt: fields.sentAt?.integerValue ? Number(fields.sentAt.integerValue) : null,
-        reminderTimestamp: fields.reminderTimestamp?.integerValue ? Number(fields.reminderTimestamp.integerValue) : 0,
-        language: fields.language?.stringValue || 'fr',
-        doctorId: fields.doctorId?.stringValue || '',
-        doctorName: fields.doctorName?.stringValue || '',
-        source: fields.source?.stringValue || 'docpocket_sms_rdv',
-        createTime: doc.createTime,
-        updateTime: doc.updateTime
-      };
-    }).sort((a, b) => {
-      // Tri par date / heure décroissante
-      const tA = a.reminderTimestamp || new Date(a.updateTime || 0).getTime();
-      const tB = b.reminderTimestamp || new Date(b.updateTime || 0).getTime();
-      return tB - tA;
-    });
+    return Array.isArray(json.appointments) ? json.appointments : [];
   } catch (e) {
-    console.warn("Échec lecture Cloud Firestore docpocket-rdv:", e.message);
+    console.warn("Échec lecture Cloud RTDB:", e.message);
     return [];
   }
 }
 
 /**
- * Supprime une instruction de rendez-vous de la base Cloud Firestore docpocket-rdv
- * (Pont Éphémère : nettoie les instructions terminées pour garder le Cloud à 0 Mo)
+ * Supprime une instruction de rendez-vous de la file Cloud RTDB
  */
 export async function deleteCloudAppointment(docId) {
   try {
     if (!docId) return false;
     const cleanId = String(docId).split('/').pop();
-    const url = `${CLOUD_CONFIG.firestoreBase}/rendezvous/${cleanId}?key=${CLOUD_CONFIG.apiKey}`;
+    const url = `${CLOUD_CONFIG.appointmentsUrl}?id=${encodeURIComponent(cleanId)}`;
     const res = await fetch(url, { method: 'DELETE' });
     if (res.ok) {
-      console.log(`✓ Instruction éphémère purgée du Cloud docpocket-rdv : ${cleanId}`);
+      console.log(`✓ Instruction purgée du Cloud RTDB : ${cleanId}`);
       return true;
     }
     return false;
   } catch (e) {
-    console.warn("Échec suppression Firestore docpocket-rdv :", e.message);
+    console.warn("Échec suppression RTDB :", e.message);
     return false;
   }
 }
 
 /**
- * Purge en masse les instructions de rendez-vous déjà envoyées par SMS (smsEnvoye === true)
- * Maintient le quota Firestore Spark gratuit et évite l'accumulation inutile de données dans le Cloud.
+ * Purge en masse les instructions déjà envoyées dans RTDB en un seul appel
  */
 export async function purgeSentCloudAppointments(appointments = []) {
   try {
-    const sentItems = appointments.filter(a => a.smsEnvoye === true);
-    let successCount = 0;
-    for (const item of sentItems) {
-      if (item.id) {
-        const ok = await deleteCloudAppointment(item.id);
-        if (ok) successCount++;
-      }
-    }
+    const res = await fetch(`${CLOUD_CONFIG.appointmentsUrl}?purgeSent=true`, { method: 'DELETE' });
+    const data = await res.json();
     return {
-      total: sentItems.length,
-      purged: successCount,
-      success: true
+      total: appointments.filter(a => a.smsEnvoye === true).length,
+      purged: data.purged || 0,
+      success: Boolean(res.ok && data.success)
     };
   } catch (e) {
     console.error("Erreur purge Cloud DocPocket SMS RDV :", e);
@@ -512,52 +461,57 @@ export async function transmitAppointmentToMobile(appointment, options = {}) {
 
   let cloudSuccess = false;
   let cloudDocId = null;
-
-  // 4. ÉCRITURE DIRECTE DANS LA BASE FIRESTORE DU PROJET docpocket-rdv
-  try {
-    const firestoreUrl = `${CLOUD_CONFIG.firestoreBase}/rendezvous?key=${CLOUD_CONFIG.apiKey}`;
-    const payload = {
-      fields: {
-        nomPatient: { stringValue: nomPatient },
-        telephone: { stringValue: telephone },
-        dateRdv: { stringValue: dateRdv },
-        heureRdv: { stringValue: heureRdv },
-        texteSms: { stringValue: texteSms },
-        language: { stringValue: language },
-        smsEnvoye: { booleanValue: false },
-        doctorId: { stringValue: doctorId },
-        doctorName: { stringValue: doctorName },
-        targetFcmToken: { stringValue: fcmToken },
-        reminderTimestamp: { integerValue: String(reminderTimestamp) },
-        localId: { integerValue: String(appointment.id || Date.now() % 100000) },
-        source: { stringValue: 'docpocket_cab' },
-        updatedAt: { integerValue: String(Date.now()) }
-      }
-    };
-
-    const fsResponse = await fetch(firestoreUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-
-    if (fsResponse.ok) {
-      const fsData = await fsResponse.json();
-      cloudDocId = fsData.name?.split('/').pop();
-      cloudSuccess = true;
-      console.log(`✓ RDV synchronisé avec succès sur le Cloud DocPocket SMS RDV : ${cloudDocId}`);
-    } else {
-      console.warn("Échec écriture Firestore REST :", await fsResponse.text());
-    }
-  } catch (err) {
-    console.warn("Erreur transmission Cloud Firestore docpocket-rdv :", err.message);
-  }
-
-  // 5. Déclenchement de l'API Vercel Cron de réveil si le rappel est dû immédiatement (ou dans les 2 min)
+  let cronResult = null;
   const now = Date.now();
   const isImmediate = forceImmediate || reminderTimestamp <= (now + 120000);
-  let cronResult = null;
-  if (isImmediate) {
+
+  // 4. ÉCRITURE DANS FIREBASE REALTIME DATABASE VIA API VERCEL (0 lecture Firestore + push immédiat intégré)
+  try {
+    const apiRes = await fetch(CLOUD_CONFIG.appointmentsUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nomPatient,
+        telephone,
+        dateRdv,
+        heureRdv,
+        texteSms,
+        language,
+        smsEnvoye: false,
+        doctorId,
+        doctorName,
+        targetFcmToken: fcmToken,
+        reminderTimestamp,
+        localId: appointment.id || Date.now() % 100000,
+        source: 'docpocket_cab',
+        immediate: isImmediate
+      })
+    });
+
+    const apiData = await apiRes.json().catch(() => ({}));
+    if (apiRes.status === 403 && apiData.revoked) {
+      deactivateSmsLicense();
+      return {
+        success: false,
+        revoked: true,
+        message: "Licence DocPocket SMS RDV révoquée. Impossible d'envoyer le rappel."
+      };
+    }
+
+    if (apiRes.ok && apiData.success) {
+      cloudDocId = apiData.id;
+      cloudSuccess = true;
+      cronResult = apiData;
+      console.log(`✓ RDV synchronisé sur RTDB (${cloudDocId}), pushSent=${apiData.pushSent}`);
+    } else {
+      console.warn("Échec API RTDB /appointments :", apiData);
+    }
+  } catch (err) {
+    console.warn("Erreur transmission API RTDB docpocket-rdv :", err.message);
+  }
+
+  // 5. Fallback réveil /api/cron uniquement si le push n'a pas déjà été envoyé par POST /appointments
+  if (isImmediate && !cronResult?.pushSent) {
     try {
       const cRes = await fetch(CLOUD_CONFIG.cronUrl, {
         method: 'GET',
@@ -565,15 +519,8 @@ export async function transmitAppointmentToMobile(appointment, options = {}) {
       });
       if (cRes.ok) {
         cronResult = await cRes.json();
-        console.log("✓ Vercel Cron déclenché avec succès :", cronResult);
       }
-    } catch (cErr) {
-      console.warn("Avertissement appel Cron Vercel :", cErr.message);
-      // Déclenchement de secours en mode no-cors pour garantir le réveil Vercel sans exception réseau
-      try {
-        await fetch(CLOUD_CONFIG.cronUrl, { method: 'GET', mode: 'no-cors' });
-      } catch {}
-    }
+    } catch {}
   }
 
   // 6. Transmission de secours vers le serveur passerelle local (port 3000 / Wi-Fi Cabinet)
