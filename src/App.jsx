@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useCallback, useDeferredValue, Suspense, lazy } from 'react';
 import {
   getAllPatients,
+  searchPatientsRanked,
   savePatient,
   deletePatientById,
   addToWaitingRoom,
@@ -122,6 +123,9 @@ function formatDoctorWelcomeName(raw) {
   return clean || 'Hamed BEN KHALIFA';
 }
 
+const NUMERIC_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const TEXT_COLLATOR = new Intl.Collator('fr', { sensitivity: 'base' });
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('patients'); // 'patients' | 'waiting' | 'agenda' | 'consultation' | 'prescriptions' | 'billing' | 'tools' | 'settings'
   const [selectedTool, setSelectedTool] = useState('mapa'); // 'mapa' | 'mail' | 'sms' | 'scores' | 'addicto'
@@ -134,6 +138,8 @@ export default function App() {
 
   const [patients, setPatients] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const [visiblePatientLimit, setVisiblePatientLimit] = useState(100);
   const [selectedPatient, setSelectedPatient] = useState(null);
   // État du témoin de synchronisation instantanée & sauvegarde (PC <-> Mobile)
   const [syncIndicator, setSyncIndicator] = useState(() => {
@@ -256,28 +262,32 @@ export default function App() {
     } catch (e) {}
   };
 
-  // Liste des patients triée dynamiquement selon le critère choisi
+  // Liste des patients filtrée et triée instantanément (classée par pertinence en cas de recherche)
   const sortedPatients = React.useMemo(() => {
+    if (deferredSearchQuery && deferredSearchQuery.trim() !== '') {
+      return searchPatientsRanked(patients, deferredSearchQuery);
+    }
+
     const list = [...patients];
     if (sortOrder === 'numfch') {
       return list.sort((a, b) => {
         const fA = a.numfch || String(a.id || '');
         const fB = b.numfch || String(b.id || '');
-        return fA.localeCompare(fB, undefined, { numeric: true, sensitivity: 'base' });
+        return NUMERIC_COLLATOR.compare(fA, fB);
       });
     }
     if (sortOrder === 'nom') {
       return list.sort((a, b) => {
-        const comp = (a.nom || '').localeCompare(b.nom || '');
+        const comp = TEXT_COLLATOR.compare(a.nom || '', b.nom || '');
         if (comp !== 0) return comp;
-        return (a.prenom || '').localeCompare(b.prenom || '');
+        return TEXT_COLLATOR.compare(a.prenom || '', b.prenom || '');
       });
     }
     if (sortOrder === 'prenom') {
       return list.sort((a, b) => {
-        const comp = (a.prenom || '').localeCompare(b.prenom || '');
+        const comp = TEXT_COLLATOR.compare(a.prenom || '', b.prenom || '');
         if (comp !== 0) return comp;
-        return (a.nom || '').localeCompare(b.nom || '');
+        return TEXT_COLLATOR.compare(a.nom || '', b.nom || '');
       });
     }
     if (sortOrder === 'consultation') {
@@ -291,7 +301,7 @@ export default function App() {
         } else if (!dateA && dateB) {
           return 1;
         }
-        return (a.nom || '').localeCompare(b.nom || '');
+        return TEXT_COLLATOR.compare(a.nom || '', b.nom || '');
       });
     }
     if (sortOrder === 'birthdate') {
@@ -301,17 +311,17 @@ export default function App() {
         if (bA && bB) return bA.localeCompare(bB);
         if (bA && !bB) return -1;
         if (!bA && bB) return 1;
-        return (a.nom || '').localeCompare(b.nom || '');
+        return TEXT_COLLATOR.compare(a.nom || '', b.nom || '');
       });
     }
     return list;
-  }, [patients, sortOrder]);
+  }, [patients, sortOrder, deferredSearchQuery]);
 
-  // Suggestions instantanées pour le champ de recherche libre
+  // Suggestions instantanées classées par pertinence dès le 1er caractère saisi
   const searchSuggestions = React.useMemo(() => {
     if (!searchQuery || searchQuery.trim().length < 1) return [];
-    return sortedPatients.slice(0, 5);
-  }, [searchQuery, sortedPatients]);
+    return searchPatientsRanked(patients, searchQuery, 12);
+  }, [searchQuery, patients]);
 
   // Patient actuellement actif (sélectionné, en consultation ou en prescription)
   const [currentActivePatient, setCurrentActivePatient] = useState(null);
@@ -488,7 +498,7 @@ export default function App() {
     startBridgeListener();
     const unsub = subscribeBridgeSync((evt) => {
       if (evt.type === 'SYNC_COMPLETE') {
-        refreshPatients(searchQuery, true);
+        refreshPatients('', true);
         setSyncIndicator({
           state: 'synced',
           lastTime: Date.now(),
@@ -522,7 +532,7 @@ export default function App() {
     // Détecte silencieusement la sauvegarde la plus récente sur Firebase
     autoSyncWithLatestBridge().then(async (res) => {
       if (res && res.action === 'pulled') {
-        await refreshPatients(searchQuery, true);
+        await refreshPatients('', true);
         setSyncIndicator({ state: 'synced', lastTime: Date.now(), label: '' });
       } else if (res && res.action === 'push_needed') {
         console.log("Synchronisation : publication de la base la plus récente vers le pont Firebase...");
@@ -532,7 +542,7 @@ export default function App() {
         if (isDemoDatabase(pats) || pats.length === 0) {
           checkAndPullExistingBackup().then(async (pulled) => {
             if (pulled) {
-              await refreshPatients(searchQuery, true);
+              await refreshPatients('', true);
               setSyncIndicator({ state: 'synced', lastTime: Date.now(), label: '' });
             } else {
               sendInitialSyncRequestFromMobile().catch(() => {});
@@ -720,12 +730,16 @@ export default function App() {
   };
 
   useEffect(() => {
-    // Premier chargement avec indicateur initial, puis mises à jour 100% discrètes et fluides
+    // Chargement complet initial (le filtrage de recherche s'effectue ensuite instantanément en mémoire)
     const isFirst = !initialPatientsLoaded;
-    refreshPatients(searchQuery, !isFirst, !isFirst).then(() => {
+    refreshPatients('', !isFirst, false).then(() => {
       if (isFirst) setInitialPatientsLoaded(true);
     });
-  }, [searchQuery]);
+  }, []);
+
+  useEffect(() => {
+    setVisiblePatientLimit(100);
+  }, [searchQuery, sortOrder]);
 
   const handleOpenAddModal = useCallback((preset = null) => {
     setEditingPatient(preset && typeof preset === 'object' && !preset.nativeEvent ? preset : null);
@@ -743,7 +757,7 @@ export default function App() {
       const savedId = await savePatient(patientData);
       setShowModal(false);
       setEditingPatient(null);
-      await refreshPatients(searchQuery);
+      await refreshPatients('');
       triggerImmediateAutoBackup('sauvegarde_fiche_patient');
 
       if (isNewPatient) {
@@ -764,7 +778,7 @@ export default function App() {
         if (selectedPatient && selectedPatient.id === id) {
           setSelectedPatient(null);
         }
-        await refreshPatients(searchQuery);
+        await refreshPatients('');
         triggerImmediateAutoBackup('suppression_fiche_patient');
       } catch (err) {
         alert("Erreur lors de la suppression : " + err.message);
@@ -2396,7 +2410,7 @@ export default function App() {
                       </div>
                     ) : (
                       <>
-                        {sortedPatients.map(p => (
+                        {sortedPatients.slice(0, visiblePatientLimit).map(p => (
                         <div
                           key={p.id}
                           onClick={() => { setSelectedPatient(p); setCurrentActivePatient(p); }}
@@ -2548,6 +2562,26 @@ export default function App() {
                         </div>
                       ))}
 
+                      {sortedPatients.length > visiblePatientLimit && (
+                        <button
+                          type="button"
+                          onClick={() => setVisiblePatientLimit(prev => prev + 100)}
+                          style={{
+                            width: '100%',
+                            padding: '10px 14px',
+                            borderRadius: '10px',
+                            background: 'rgba(56, 189, 248, 0.15)',
+                            border: '1px solid rgba(56, 189, 248, 0.35)',
+                            color: '#38bdf8',
+                            fontWeight: 700,
+                            fontSize: '0.85rem',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          ➕ Afficher 100 patients supplémentaires ({sortedPatients.length - visiblePatientLimit} restants)
+                        </button>
+                      )}
+
                       {/* Pied de liste Mobile avec compteur et bouton retour haut */}
                       <div style={{
                         display: 'flex',
@@ -2662,7 +2696,7 @@ export default function App() {
                             </td>
                           </tr>
                         ) : (
-                          sortedPatients.map(p => (
+                          sortedPatients.slice(0, visiblePatientLimit).map(p => (
                             <tr
                               key={p.id}
                               onClick={() => { setSelectedPatient(p); setCurrentActivePatient(p); }}
@@ -2784,6 +2818,28 @@ export default function App() {
                               </td>
                             </tr>
                           ))
+                        )}
+                        {sortedPatients.length > visiblePatientLimit && (
+                          <tr>
+                            <td colSpan="8" style={{ padding: '14px 16px', textAlign: 'center', background: 'rgba(15, 23, 42, 0.7)' }}>
+                              <button
+                                type="button"
+                                onClick={() => setVisiblePatientLimit(prev => prev + 100)}
+                                style={{
+                                  padding: '8px 18px',
+                                  borderRadius: '8px',
+                                  background: 'rgba(56, 189, 248, 0.15)',
+                                  border: '1px solid rgba(56, 189, 248, 0.4)',
+                                  color: '#38bdf8',
+                                  fontWeight: 700,
+                                  fontSize: '0.85rem',
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                ➕ Afficher 100 patients supplémentaires ({sortedPatients.length - visiblePatientLimit} restants)
+                              </button>
+                            </td>
+                          </tr>
                         )}
                       </tbody>
                     </table>
@@ -3221,7 +3277,7 @@ export default function App() {
           onMerged={async () => {
             setShowBatchDuplicatesModal(false);
             setSelectedPatientIds([]);
-            await refreshPatients(searchQuery);
+            await refreshPatients('');
           }}
         />
       )}
@@ -3244,7 +3300,7 @@ export default function App() {
           onMerged={async ({ targetPatient: tp }) => {
             setMergeModalData(null);
             setSelectedPatientIds([]);
-            await refreshPatients(searchQuery);
+            await refreshPatients('');
             if (selectedPatient) {
               setSelectedPatient(tp);
             }

@@ -7,7 +7,8 @@ import React, { useState, useEffect } from 'react';
 import { 
   getAllPatients, 
   getAllCertificates, 
-  deleteCertificate 
+  deleteCertificate,
+  searchPatientsRanked
 } from '../services/patientStorage';
 import { 
   getAllTemplates, 
@@ -179,14 +180,9 @@ function CertificatesView({
     printWindow.document.close();
   };
 
-  // Filtrage des patients pour sélection rapide
+  // Filtrage des patients pour sélection rapide (classé par pertinence)
   const filteredPatients = patientSearch.trim()
-    ? patients.filter(p => {
-        const full = `${p.nom || ''} ${p.prenom || ''}`.toLowerCase();
-        const cin = (p.cin || '').toLowerCase();
-        const q = patientSearch.toLowerCase();
-        return full.includes(q) || cin.includes(q);
-      }).slice(0, 10)
+    ? searchPatientsRanked(patients, patientSearch, 12)
     : [];
 
   // Filtrage des modèles

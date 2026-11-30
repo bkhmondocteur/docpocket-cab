@@ -504,83 +504,219 @@ export function sanitizePatientRecord(p) {
 }
 
 // -------------------------------------------------------------
-// RECHERCHE LIBRE & INTELLIGENTE DU BLOC PATIENTS
-// (Nom, Prénom ou l'un d'eux, Date de naissance, N° CIN, N° de Fiche)
+// RECHERCHE LIBRE, SENSIBLE & CLASSÉE PAR PERTINENCE DU BLOC PATIENTS
+// (Nom, Prénom ou l'un d'eux, Date de naissance, N° CIN, N° de Fiche, Tél)
 // -------------------------------------------------------------
-export function matchPatientFreeSearch(p, search) {
-  if (!search || !search.trim()) return true;
-  const rawQ = search.trim().toLowerCase();
-
-  const normalize = (str) => (str || '')
+function normalizeSearchText(str) {
+  return (str || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase();
+    .replace(/[-_'’.,/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+    .trim();
+}
 
-  const qNorm = normalize(rawQ);
+const patientSearchIndexCache = new WeakMap();
 
-  // 1. Numéro de fiche / ID dossier (ex: 'F-2026-001', '001', '1', '2026-001')
-  const numFiche = normalize(p.numfch || '');
-  const idStr = String(p.id || '');
-  if (numFiche.includes(qNorm) || idStr === rawQ) return true;
-  const digitsOnlyQ = rawQ.replace(/\D/g, '');
-  if (digitsOnlyQ) {
-    const numFicheDigits = numFiche.replace(/\D/g, '');
-    if ((numFicheDigits && numFicheDigits.includes(digitsOnlyQ)) || idStr === digitsOnlyQ) {
-      return true;
-    }
+function getPatientSearchIndex(p) {
+  if (p && typeof p === 'object') {
+    const cached = patientSearchIndexCache.get(p);
+    if (cached) return cached;
   }
 
-  // 2. Numéro de CIN (ex: '05489632')
-  const cinStr = (p.cin || '').toLowerCase().replace(/\s/g, '');
-  if (cinStr && (cinStr.includes(rawQ) || (digitsOnlyQ && cinStr.includes(digitsOnlyQ)))) return true;
+  const nomNorm = normalizeSearchText(p.nom || '');
+  const prenomNorm = normalizeSearchText(p.prenom || '');
+  const fullnameNorm = `${nomNorm} ${prenomNorm}`.trim();
+  const reverseFullname = `${prenomNorm} ${nomNorm}`.trim();
+  const compactFull = fullnameNorm.replace(/\s+/g, '');
+  const compactReverse = reverseFullname.replace(/\s+/g, '');
+  const nameWords = fullnameNorm ? fullnameNorm.split(' ') : [];
 
-  // 3. Date de Naissance (Formats: YYYY-MM-DD, DD/MM/YYYY, DD-MM-YYYY, DD/MM, YYYY)
+  const numFicheRaw = (p.numfch || '').toLowerCase();
+  const numFicheNorm = normalizeSearchText(p.numfch || '');
+  const numFicheDigits = numFicheNorm.replace(/\D/g, '');
+  const idStr = String(p.id || '');
+  const cinStr = (p.cin || '').toLowerCase().replace(/\s/g, '');
+  const telStr = (p.telephone || '').replace(/\s/g, '');
+  const cnamStr = (p.cnamid || '').toLowerCase().replace(/\s/g, '');
+  const etatCivilNorm = normalizeSearchText(p.etat_civil || '');
+
   const bdate = p.birthdate || p.date_naissance || '';
+  let frDate = '';
+  let cleanB = '';
   if (bdate) {
     const parts = bdate.split(/[-/]/);
-    let frDate = '';
     if (parts.length === 3) {
-      if (parts[0].length === 4) { // YYYY-MM-DD
-        frDate = `${parts[2]}/${parts[1]}/${parts[0]}`; // DD/MM/YYYY
-      } else { // DD-MM-YYYY
-        frDate = `${parts[0]}/${parts[1]}/${parts[2]}`;
-      }
+      frDate = parts[0].length === 4
+        ? `${parts[2]}/${parts[1]}/${parts[0]}`
+        : `${parts[0]}/${parts[1]}/${parts[2]}`;
     }
-    const cleanB = bdate.replace(/[^\d]/g, '');
-    if (
-      bdate.toLowerCase().includes(rawQ) ||
-      frDate.includes(rawQ) ||
-      frDate.replace(/\//g, '-').includes(rawQ) ||
-      (digitsOnlyQ.length >= 2 && cleanB.includes(digitsOnlyQ))
-    ) {
-      return true;
+    cleanB = bdate.replace(/[^\d]/g, '');
+  }
+
+  const idx = {
+    nomNorm,
+    prenomNorm,
+    fullnameNorm,
+    reverseFullname,
+    compactFull,
+    compactReverse,
+    nameWords,
+    numFicheRaw,
+    numFicheNorm,
+    numFicheDigits,
+    idStr,
+    cinStr,
+    telStr,
+    cnamStr,
+    etatCivilNorm,
+    bdateLower: bdate ? bdate.toLowerCase() : '',
+    frDate,
+    frDateDash: frDate ? frDate.replace(/\//g, '-') : '',
+    cleanB,
+    combined: `${fullnameNorm} ${numFicheNorm} ${cinStr} ${telStr} ${cnamStr} ${bdate ? bdate.toLowerCase() : ''} ${frDate} ${cleanB}`
+  };
+
+  if (p && typeof p === 'object') {
+    patientSearchIndexCache.set(p, idx);
+  }
+  return idx;
+}
+
+export function scorePatientSearchMatch(p, search) {
+  if (!search || !search.trim()) return 1;
+  const rawQ = search.trim().toLowerCase();
+  const qNorm = normalizeSearchText(rawQ);
+  const compactQ = qNorm.replace(/\s+/g, '');
+  const digitsOnlyQ = rawQ.replace(/\D/g, '');
+
+  const idx = getPatientSearchIndex(p);
+  const {
+    nomNorm,
+    prenomNorm,
+    fullnameNorm,
+    reverseFullname,
+    compactFull,
+    compactReverse,
+    nameWords,
+    numFicheRaw,
+    numFicheNorm,
+    idStr,
+    cinStr,
+    telStr,
+    cnamStr,
+    frDate,
+    cleanB
+  } = idx;
+
+  // 1. Correspondances prioritaires Nom / Prénom (exact, début de champ, début de mot)
+  if (qNorm) {
+    if (nomNorm === qNorm || prenomNorm === qNorm || fullnameNorm === qNorm || reverseFullname === qNorm) {
+      return 1200;
+    }
+    if (nomNorm.startsWith(qNorm) || prenomNorm.startsWith(qNorm)) {
+      return 1000;
+    }
+    if (fullnameNorm.startsWith(qNorm) || reverseFullname.startsWith(qNorm)) {
+      return 900;
     }
   }
 
-  // 4. Nom, Prénom, Nom + Prénom, Prénom + Nom (Ordre libre et mots multiples)
-  const nomNorm = normalize(p.nom || '');
-  const prenomNorm = normalize(p.prenom || '');
-  const fullnameNorm = `${nomNorm} ${prenomNorm}`;
-  const reverseFullname = `${prenomNorm} ${nomNorm}`;
-
-  if (nomNorm.includes(qNorm) || prenomNorm.includes(qNorm) || fullnameNorm.includes(qNorm) || reverseFullname.includes(qNorm)) {
-    return true;
+  // 2. Début d'un mot composant le nom ou le prénom (ex: 'salah' -> 'BEN SALAH', 'ali' -> 'BEN ALI')
+  if (qNorm && nameWords.some(w => w.startsWith(qNorm))) {
+    return 750;
   }
 
-  // Découpage multi-mots (ex: 'hamed ben' ou 'fatma trabelsi')
-  const tokens = qNorm.split(/\s+/).filter(Boolean);
+  // 3. Numéro de fiche / ID dossier / CIN / Téléphone
+  if (
+    idStr === rawQ ||
+    (digitsOnlyQ && idStr === digitsOnlyQ) ||
+    (cinStr && (cinStr.startsWith(rawQ) || (digitsOnlyQ && cinStr.startsWith(digitsOnlyQ)))) ||
+    (numFicheRaw && (numFicheRaw.startsWith(rawQ) || numFicheNorm.startsWith(qNorm))) ||
+    (telStr && digitsOnlyQ && telStr.startsWith(digitsOnlyQ))
+  ) {
+    return 650;
+  }
+
+  // 4. Recherche multi-mots dans n'importe quel ordre (ex: 'ben kh', 'hamed ben', 'ali 1980')
+  const tokens = qNorm ? qNorm.split(' ').filter(Boolean) : [];
   if (tokens.length > 1) {
-    const combined = `${nomNorm} ${prenomNorm} ${numFiche} ${cinStr} ${bdate}`;
-    const allMatch = tokens.every(tok => combined.includes(tok));
-    if (allMatch) return true;
+    if (tokens.every(tok => nameWords.some(w => w.startsWith(tok)))) {
+      return 850;
+    }
+    if (tokens.every(tok => idx.combined.includes(tok))) {
+      return 500;
+    }
   }
 
-  // 5. Téléphone, CNAM, Situation
-  if (p.telephone && p.telephone.replace(/\s/g, '').includes(rawQ.replace(/\s/g, ''))) return true;
-  if (p.cnamid && p.cnamid.toLowerCase().includes(rawQ)) return true;
-  if (p.etat_civil && p.etat_civil.toLowerCase().includes(rawQ)) return true;
+  // 6. Noms composés saisis sans espace (ex: 'bensalah' <-> 'BEN SALAH')
+  if (compactQ.length >= 2 && (compactFull.includes(compactQ) || compactReverse.includes(compactQ))) {
+    return compactFull.startsWith(compactQ) || compactReverse.startsWith(compactQ) ? 700 : 350;
+  }
 
-  return false;
+  // 6. Sous-chaîne générale sur tous les critères
+  const compactRawQ = rawQ.replace(/\s+/g, '');
+  if (
+    (qNorm && (
+      nomNorm.includes(qNorm) ||
+      prenomNorm.includes(qNorm) ||
+      fullnameNorm.includes(qNorm) ||
+      reverseFullname.includes(qNorm) ||
+      numFicheNorm.includes(qNorm)
+    )) ||
+    (numFicheRaw && numFicheRaw.includes(rawQ)) ||
+    (digitsOnlyQ && idx.numFicheDigits.includes(digitsOnlyQ)) ||
+    (cinStr && (cinStr.includes(rawQ) || (digitsOnlyQ && cinStr.includes(digitsOnlyQ)))) ||
+    (idx.bdateLower && (
+      idx.bdateLower.includes(rawQ) ||
+      frDate.includes(rawQ) ||
+      idx.frDateDash.includes(rawQ) ||
+      (digitsOnlyQ.length >= 2 && cleanB.includes(digitsOnlyQ))
+    )) ||
+    (telStr && telStr.includes(compactRawQ)) ||
+    (cnamStr && cnamStr.includes(compactRawQ)) ||
+    (idx.etatCivilNorm && idx.etatCivilNorm.includes(qNorm))
+  ) {
+    return 200;
+  }
+
+  return 0;
+}
+
+export function matchPatientFreeSearch(p, search) {
+  return scorePatientSearchMatch(p, search) > 0;
+}
+
+export function searchPatientsRanked(patientsList = [], search = '', limit = null) {
+  if (!Array.isArray(patientsList) || patientsList.length === 0) return [];
+  if (!search || !search.trim()) {
+    return limit ? patientsList.slice(0, limit) : [...patientsList];
+  }
+
+  const scored = [];
+  for (let i = 0; i < patientsList.length; i++) {
+    const p = patientsList[i];
+    const score = scorePatientSearchMatch(p, search);
+    if (score > 0) {
+      scored.push({ p, score });
+    }
+  }
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const nomA = a.p.nom || '';
+    const nomB = b.p.nom || '';
+    if (nomA !== nomB) return nomA.localeCompare(nomB);
+    return (a.p.prenom || '').localeCompare(b.p.prenom || '');
+  });
+
+  const max = limit && limit > 0 ? Math.min(limit, scored.length) : scored.length;
+  const result = new Array(max);
+  for (let i = 0; i < max; i++) {
+    result[i] = scored[i].p;
+  }
+  return result;
 }
 
 // -------------------------------------------------------------

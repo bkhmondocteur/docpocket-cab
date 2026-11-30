@@ -6,7 +6,8 @@ import {
   deleteAppointment, 
   getAllPatients,
   addToWaitingRoom,
-  onDataChange
+  onDataChange,
+  searchPatientsRanked
 } from '../services/patientStorage';
 import { triggerImmediateAutoBackup } from '../services/autoBackupService';
 import { 
@@ -346,15 +347,9 @@ function AgendaView({
     }
   };
 
-  const filteredPatients = patients.filter(p => {
-    if (!searchPatient) return true;
-    const term = searchPatient.toLowerCase().trim();
-    const fullName1 = `${p.nom || ''} ${p.prenom || ''}`.toLowerCase();
-    const fullName2 = `${p.prenom || ''} ${p.nom || ''}`.toLowerCase();
-    const phone = String(p.telephone || '');
-    const num = String(p.numfch || p.id || '');
-    return fullName1.includes(term) || fullName2.includes(term) || phone.includes(term) || num.includes(term);
-  });
+  const filteredPatients = searchPatient.trim()
+    ? searchPatientsRanked(patients, searchPatient)
+    : patients;
 
   return (
     <div className="animate-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>

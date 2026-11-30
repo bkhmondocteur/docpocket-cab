@@ -4,7 +4,8 @@ import {
   getAllPrescriptions, 
   getPrescriptionsByPatient, 
   savePrescription, 
-  deletePrescriptionById 
+  deletePrescriptionById,
+  searchPatientsRanked
 } from '../services/patientStorage';
 import { 
   searchMedicaments, 
@@ -483,15 +484,7 @@ function PrescriptionView({
                   zIndex: 50,
                   boxShadow: '0 10px 25px rgba(0,0,0,0.5)'
                 }}>
-                  {patients
-                    .filter(p => {
-                      const q = searchPatient.trim().toLowerCase();
-                      return (p.nom && p.nom.toLowerCase().includes(q)) ||
-                             (p.prenom && p.prenom.toLowerCase().includes(q)) ||
-                             (p.cin && p.cin.includes(q)) ||
-                             (p.telephone && p.telephone.includes(q));
-                    })
-                    .slice(0, 8)
+                  {searchPatientsRanked(patients, searchPatient, 12)
                     .map(p => (
                       <div
                         key={p.id}

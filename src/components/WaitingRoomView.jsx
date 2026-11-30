@@ -4,7 +4,8 @@ import {
   addToWaitingRoom, 
   updateWaitingStatus, 
   removeFromWaitingRoom,
-  getAllPatients 
+  getAllPatients,
+  searchPatientsRanked
 } from '../services/patientStorage';
 
 function WaitingRoomView({ onStartConsultation, onNewPatient }) {
@@ -93,13 +94,10 @@ function WaitingRoomView({ onStartConsultation, onNewPatient }) {
     }
   };
 
-  // Filtrage des patients dans la modale d'ajout
-  const filteredPatients = patients.filter(p => 
-    p.nom.toLowerCase().includes(searchPatient.toLowerCase()) ||
-    p.prenom.toLowerCase().includes(searchPatient.toLowerCase()) ||
-    (p.telephone && p.telephone.includes(searchPatient)) ||
-    (p.cin && p.cin.includes(searchPatient))
-  );
+  // Filtrage des patients dans la modale d'ajout (classé par pertinence)
+  const filteredPatients = searchPatient.trim()
+    ? searchPatientsRanked(patients, searchPatient, 50)
+    : patients;
 
   const waitingCount = waitingList.filter(w => w.status === 'waiting').length;
   const inConsultCount = waitingList.filter(w => w.status === 'in_consultation').length;
