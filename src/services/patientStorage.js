@@ -2464,6 +2464,11 @@ export async function savePatientDocument(doc) {
     type: doc.type || 'image/jpeg',
     date: doc.date || new Date().toISOString().slice(0, 10),
     dataUrl: doc.dataUrl,
+    ...(doc.source ? { source: doc.source } : {}),
+    ...(doc.sender ? { sender: doc.sender } : {}),
+    ...(doc.subject ? { subject: doc.subject } : {}),
+    ...(doc.reportId ? { reportId: doc.reportId } : {}),
+    ...(doc.aiInterpretation ? { aiInterpretation: doc.aiInterpretation } : {}),
     createdAt: doc.createdAt || new Date().toISOString()
   };
   return new Promise((resolve, reject) => {

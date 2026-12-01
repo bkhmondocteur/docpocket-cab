@@ -1,13 +1,9 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, Suspense, lazy } from 'react';
 import {
   getMapaRecords,
   saveMapaRecord,
   deleteMapaRecord,
   generateSampleMapaReadings,
-  getMailHistory,
-  saveMailLog,
-  getMailTemplates,
-  DEFAULT_MAIL_TEMPLATES,
   getSmsHistory,
   saveSmsLog,
   DEFAULT_SMS_TEMPLATES,
@@ -18,6 +14,8 @@ import {
   saveAddictoRecord,
   deleteAddictoRecord
 } from '../services/toolsStorage';
+
+const MailPocketProView = lazy(() => import('./MailPocketProView'));
 import { 
   isSmsRdvActivated, 
   getSmsLicenseStatus, 
@@ -47,7 +45,9 @@ function OutilsView({
   onToolChange = () => {},
   currentPatient = null,
   allPatients = [],
-  onOpenConsultation = () => {}
+  onOpenConsultation = () => {},
+  onRequestConfirmReports = null,
+  onOpenPatientDossier = null
 }) {
   const [activeTool, setActiveTool] = useState(initialTool); // 'mapa' | 'mail' | 'sms' | 'scores'
   const [selectedPatientId, setSelectedPatientId] = useState(currentPatient ? String(currentPatient.id) : '');
@@ -346,10 +346,15 @@ function OutilsView({
         )}
 
         {activeTool === 'mail' && (
-          <MailPocketProModule
-            patient={activePatient}
-            onNotify={showNotification}
-          />
+          <Suspense fallback={<div style={{ padding: '24px', color: '#94a3b8' }}>Chargement de MailPocket Pro...</div>}>
+            <MailPocketProView
+              patient={activePatient}
+              allPatients={allPatients}
+              onNotify={showNotification}
+              onRequestConfirmReports={onRequestConfirmReports}
+              onOpenPatientDossier={onOpenPatientDossier}
+            />
+          </Suspense>
         )}
 
         {activeTool === 'sms' && (
@@ -1256,295 +1261,6 @@ function DocPocketMapaModule({ patient, onNotify }) {
               })}
             </tbody>
           </table>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ============================================================================
-// 2. MODULE MAILPOCKET PRO (MESSAGERIE & RÉSULTATS MÉDICAUX)
-// ============================================================================
-function MailPocketProModule({ patient, onNotify }) {
-  const templates = useMemo(() => getMailTemplates(), []);
-  const [selectedTemplateId, setSelectedTemplateId] = useState(templates[0]?.id || 'bilan_bio');
-  const [destinataireType, setDestinataireType] = useState('patient'); // 'patient' | 'confrere' | 'labo'
-  const [destinataireEmail, setDestinataireEmail] = useState(patient?.email || '');
-  const [destinataireNom, setDestinataireNom] = useState(patient ? `${patient.nom} ${patient.prenom}` : '');
-  const [objet, setObjet] = useState('');
-  const [corps, setCorps] = useState('');
-  const [history, setHistory] = useState(() => getMailHistory());
-
-  useEffect(() => {
-    if (patient) {
-      if (destinataireType === 'patient') {
-        setDestinataireEmail(patient.email || '');
-        setDestinataireNom(`${patient.nom} ${patient.prenom}`);
-      }
-    }
-  }, [patient, destinataireType]);
-
-  useEffect(() => {
-    const tmpl = templates.find(t => t.id === selectedTemplateId);
-    if (tmpl) {
-      setObjet(tmpl.objet);
-      setCorps(tmpl.corps);
-    }
-  }, [selectedTemplateId, templates]);
-
-  const handleSendViaMailClient = () => {
-    if (!destinataireEmail) {
-      alert('Veuillez renseigner une adresse email valide.');
-      return;
-    }
-    const mailtoUrl = `mailto:${encodeURIComponent(destinataireEmail)}?subject=${encodeURIComponent(objet)}&body=${encodeURIComponent(corps)}`;
-    window.open(mailtoUrl, '_blank');
-
-    const logEntry = {
-      destinataireEmail,
-      destinataireNom,
-      type: destinataireType,
-      objet,
-      corps: corps.slice(0, 150) + '...',
-      patientId: patient?.id || null
-    };
-    const saved = saveMailLog(logEntry);
-    setHistory(getMailHistory());
-    onNotify('Email préparé et ouvert dans votre client de messagerie');
-  };
-
-  const handleCopyMessage = () => {
-    const fullText = `À : ${destinataireEmail}\nObjet : ${objet}\n\n${corps}`;
-    navigator.clipboard.writeText(fullText);
-    onNotify('Texte de l\'email copié dans le presse-papier');
-  };
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-      <div style={{
-        background: '#1e293b',
-        borderRadius: '12px',
-        padding: '18px 22px',
-        border: '1px solid rgba(255, 255, 255, 0.08)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        flexWrap: 'wrap',
-        gap: '14px'
-      }}>
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <h2 style={{ margin: 0, fontSize: '1.2rem', color: '#f8fafc', fontWeight: 700 }}>
-              MailPocket Pro - Messagerie Médicale Sécurisée
-            </h2>
-            <span style={{
-              background: 'rgba(16, 185, 129, 0.15)',
-              color: '#34d399',
-              fontSize: '0.75rem',
-              padding: '2px 8px',
-              borderRadius: '6px',
-              fontWeight: 600
-            }}>
-              Résultats & Liaison Confrères
-            </span>
-          </div>
-          <div style={{ fontSize: '0.82rem', color: '#94a3b8', marginTop: '4px' }}>
-            Transmission confidentielle de résultats de bilans, courriers d'adressage et ordonnances
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', gap: '10px' }}>
-          <button
-            onClick={handleCopyMessage}
-            style={{
-              padding: '8px 14px',
-              borderRadius: '8px',
-              background: 'rgba(255,255,255,0.08)',
-              border: 'none',
-              color: '#cbd5e1',
-              fontSize: '0.8rem',
-              fontWeight: 600,
-              cursor: 'pointer'
-            }}
-          >
-            📋 Copier le Message
-          </button>
-          <button
-            onClick={handleSendViaMailClient}
-            style={{
-              padding: '8px 18px',
-              borderRadius: '8px',
-              background: 'linear-gradient(135deg, #0284c7 0%, #0369a1 100%)',
-              border: 'none',
-              color: '#fff',
-              fontSize: '0.85rem',
-              fontWeight: 700,
-              cursor: 'pointer',
-              boxShadow: '0 4px 12px rgba(2, 132, 199, 0.35)'
-            }}
-          >
-            🚀 Envoyer (Client Messagerie)
-          </button>
-        </div>
-      </div>
-
-      {/* Formulaire d'envoi & Modèles */}
-      <div style={{
-        display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))',
-        gap: '20px'
-      }}>
-        {/* Éditeur de message */}
-        <div style={{
-          background: '#131d36',
-          borderRadius: '12px',
-          padding: '20px',
-          border: '1px solid rgba(255, 255, 255, 0.05)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '14px'
-        }}>
-          <div style={{ display: 'flex', gap: '10px' }}>
-            {['patient', 'confrere', 'labo'].map(type => (
-              <button
-                key={type}
-                type="button"
-                onClick={() => setDestinataireType(type)}
-                style={{
-                  flex: 1,
-                  padding: '7px',
-                  borderRadius: '6px',
-                  border: 'none',
-                  background: destinataireType === type ? 'rgba(56, 189, 248, 0.2)' : 'rgba(255,255,255,0.04)',
-                  color: destinataireType === type ? '#38bdf8' : '#94a3b8',
-                  fontSize: '0.8rem',
-                  fontWeight: destinataireType === type ? 700 : 500,
-                  cursor: 'pointer'
-                }}
-              >
-                {type === 'patient' ? '👤 Patient' : type === 'confrere' ? '👨‍⚕️ Confrère Spécialiste' : '🔬 Laboratoire'}
-              </button>
-            ))}
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-            <div>
-              <label style={{ fontSize: '0.78rem', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>
-                Nom du destinataire :
-              </label>
-              <input
-                type="text"
-                value={destinataireNom}
-                onChange={(e) => setDestinataireNom(e.target.value)}
-                placeholder="Ex: M. BEN SALAH / Dr. TRABELSI"
-                style={{ width: '100%', padding: '8px 12px', background: '#0f172a', border: '1px solid #334155', borderRadius: '8px', color: '#fff', fontSize: '0.85rem' }}
-              />
-            </div>
-            <div>
-              <label style={{ fontSize: '0.78rem', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>
-                Adresse Email :
-              </label>
-              <input
-                type="email"
-                required
-                value={destinataireEmail}
-                onChange={(e) => setDestinataireEmail(e.target.value)}
-                placeholder="exemple@email.com"
-                style={{ width: '100%', padding: '8px 12px', background: '#0f172a', border: '1px solid #334155', borderRadius: '8px', color: '#38bdf8', fontSize: '0.85rem' }}
-              />
-            </div>
-          </div>
-
-          <div>
-            <label style={{ fontSize: '0.78rem', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>
-              Modèle Pré-rempli :
-            </label>
-            <select
-              value={selectedTemplateId}
-              onChange={(e) => setSelectedTemplateId(e.target.value)}
-              style={{ width: '100%', padding: '8px 12px', background: '#0f172a', border: '1px solid #334155', borderRadius: '8px', color: '#fff', fontSize: '0.85rem' }}
-            >
-              {templates.map(t => (
-                <option key={t.id} value={t.id}>{t.titre}</option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label style={{ fontSize: '0.78rem', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>
-              Objet du message :
-            </label>
-            <input
-              type="text"
-              value={objet}
-              onChange={(e) => setObjet(e.target.value)}
-              style={{ width: '100%', padding: '8px 12px', background: '#0f172a', border: '1px solid #334155', borderRadius: '8px', color: '#fff', fontSize: '0.85rem', fontWeight: 600 }}
-            />
-          </div>
-
-          <div>
-            <label style={{ fontSize: '0.78rem', color: '#94a3b8', display: 'block', marginBottom: '4px' }}>
-              Corps de la communication médicale :
-            </label>
-            <textarea
-              rows={8}
-              value={corps}
-              onChange={(e) => setCorps(e.target.value)}
-              style={{
-                width: '100%',
-                padding: '10px 12px',
-                background: '#0f172a',
-                border: '1px solid #334155',
-                borderRadius: '8px',
-                color: '#f8fafc',
-                fontSize: '0.88rem',
-                lineHeight: 1.5,
-                fontFamily: 'inherit',
-                resize: 'vertical'
-              }}
-            />
-          </div>
-        </div>
-
-        {/* Historique des envois récents */}
-        <div style={{
-          background: '#1e293b',
-          borderRadius: '12px',
-          padding: '20px',
-          border: '1px solid rgba(255, 255, 255, 0.08)',
-          display: 'flex',
-          flexDirection: 'column'
-        }}>
-          <h3 style={{ margin: '0 0 12px', fontSize: '0.98rem', fontWeight: 700, color: '#f8fafc' }}>
-            🕒 Historique des Communications MailPocket ({history.length})
-          </h3>
-
-          <div style={{ flex: 1, overflowY: 'auto', maxHeight: '380px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-            {history.length === 0 ? (
-              <div style={{ padding: '30px 10px', textAlign: 'center', color: '#64748b', fontSize: '0.85rem' }}>
-                Aucun email envoyé pour le moment.
-              </div>
-            ) : (
-              history.map((h, i) => (
-                <div key={i} style={{
-                  padding: '12px',
-                  borderRadius: '8px',
-                  background: '#0f172a',
-                  border: '1px solid rgba(255,255,255,0.05)',
-                  fontSize: '0.8rem'
-                }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <strong style={{ color: '#38bdf8' }}>{h.destinataireNom || h.destinataireEmail}</strong>
-                    <span style={{ fontSize: '0.7rem', color: '#64748b' }}>
-                      {new Date(h.date).toLocaleDateString('fr-FR')} {new Date(h.date).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
-                    </span>
-                  </div>
-                  <div style={{ color: '#cbd5e1', fontWeight: 600, marginTop: '2px' }}>{h.objet}</div>
-                  <div style={{ color: '#94a3b8', fontSize: '0.75rem', marginTop: '2px' }}>{h.destinataireEmail}</div>
-                </div>
-              ))
-            )}
-          </div>
         </div>
       </div>
     </div>

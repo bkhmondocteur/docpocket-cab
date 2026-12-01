@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useDeferredValue, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useCallback, useDeferredValue, useRef, Suspense, lazy } from 'react';
 import {
   getAllPatients,
   searchPatientsRanked,
@@ -24,6 +24,14 @@ import CnamDeadlineAlertBanner from './components/CnamDeadlineAlertBanner';
 import { getAllActiveCnamAlerts } from './services/cnamAlertService';
 import LicenseLockModal from './components/LicenseLockModal';
 import PinLockModal from './components/PinLockModal';
+import {
+  fetchMailPocketConfig,
+  fetchMailPocketReports,
+  processIncomingMailPocketReports,
+  archiveReportToPatient,
+  snoozeMailPocketReport,
+  getReportUniqueKey
+} from './services/mailPocketService';
 
 // Chargement différé (Code-Splitting) des vues & modales lourdes pour démarrage instantané
 const PatientDetail = lazy(() => import('./components/PatientDetail'));
@@ -45,6 +53,7 @@ const TemplateLayoutEditorModal = lazy(() => import('./components/TemplateLayout
 const AboutUpdateModal = lazy(() => import('./components/AboutUpdateModal'));
 const UnsettledConsultationModal = lazy(() => import('./components/UnsettledConsultationModal'));
 const PractitionerSwitchModal = lazy(() => import('./components/PractitionerSwitchModal'));
+const MailPocketConfirmModal = lazy(() => import('./components/MailPocketConfirmModal'));
 
 function ModuleLoadingFallback() {
   return (
@@ -170,6 +179,38 @@ export default function App() {
   const [activePractitioner, setActivePractitioner] = useState(() => getActivePractitioner());
   const [showPractitionerModal, setShowPractitionerModal] = useState(false);
   const [practitionerToast, setPractitionerToast] = useState(null);
+
+  // MailPocket Pro : File de confirmation des bilans ambigus & notification d'archivage auto
+  const [mailPocketConfirmQueue, setMailPocketConfirmQueue] = useState([]);
+  const [mailPocketDoctorEmail, setMailPocketDoctorEmail] = useState('');
+  const [pendingNewPatientReport, setPendingNewPatientReport] = useState(null);
+  const [mailPocketToast, setMailPocketToast] = useState(null);
+  const patientsRef = useRef(patients);
+  const mailToastTimerRef = useRef(null);
+
+  const showMailPocketToast = useCallback((message, targetPatient = null) => {
+    setMailPocketToast({ message, patient: targetPatient });
+    if (mailToastTimerRef.current) clearTimeout(mailToastTimerRef.current);
+    mailToastTimerRef.current = setTimeout(() => {
+      setMailPocketToast(null);
+    }, 6500);
+  }, []);
+
+  const enqueueMailPocketConfirmations = useCallback((items = []) => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    setMailPocketConfirmQueue(prev => {
+      const existingKeys = new Set(prev.map(entry => getReportUniqueKey(entry.report)));
+      const next = [...prev];
+      for (const item of items) {
+        const key = getReportUniqueKey(item?.report);
+        if (key && !existingKeys.has(key)) {
+          existingKeys.add(key);
+          next.push(item);
+        }
+      }
+      return next;
+    });
+  }, []);
 
   // Message de bienvenue affiché pendant 5 secondes à l'ouverture pour le médecin
   const [welcomeBannerVisible, setWelcomeBannerVisible] = useState(false);
@@ -398,6 +439,76 @@ export default function App() {
       clearTimeout(timer);
     };
   }, [appUnlocked, licenseInfo?.isLicensed]);
+
+  // Synchronisation du ref patients & Veille silencieuse MailPocket Pro (archivage auto ou popup doute)
+  useEffect(() => {
+    patientsRef.current = patients;
+  }, [patients]);
+
+  useEffect(() => {
+    if (!appUnlocked || !licenseInfo?.isLicensed) return;
+    let cancelled = false;
+    let pollInFlight = false;
+
+    const pollIncomingBilans = async () => {
+      if (cancelled || pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const cfg = await fetchMailPocketConfig();
+        if (cancelled || !cfg?.doctorEmail) return;
+        setMailPocketDoctorEmail(cfg.doctorEmail);
+        if (cfg.autoPollEnabled === false) return;
+
+        const reports = await fetchMailPocketReports(cfg.doctorEmail);
+        if (cancelled || !Array.isArray(reports) || reports.length === 0) return;
+
+        const { autoArchived, needsConfirmation } = await processIncomingMailPocketReports(
+          reports,
+          patientsRef.current,
+          { doctorEmail: cfg.doctorEmail, includeHistoricalDoubts: false }
+        );
+        if (cancelled) return;
+
+        if (autoArchived.length === 1) {
+          const item = autoArchived[0];
+          showMailPocketToast(
+            `🔬 Bilan labo archivé automatiquement : ${item.patient.nom} ${item.patient.prenom}`,
+            item.patient
+          );
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('docpocket_document_synced', { detail: { patientId: item.patient.id } }));
+          }
+        } else if (autoArchived.length > 1) {
+          showMailPocketToast(
+            `🔬 ${autoArchived.length} bilans labo archivés automatiquement dans les dossiers patients.`
+          );
+          if (typeof window !== 'undefined') {
+            for (const item of autoArchived) {
+              window.dispatchEvent(new CustomEvent('docpocket_document_synced', { detail: { patientId: item.patient.id } }));
+            }
+          }
+        }
+
+        if (needsConfirmation.length > 0) {
+          enqueueMailPocketConfirmations(needsConfirmation);
+        }
+      } catch (e) {
+        console.warn('[MailPocket] Veille silencieuse ignorée:', e.message);
+      } finally {
+        pollInFlight = false;
+      }
+    };
+
+    const initialTimer = setTimeout(pollIncomingBilans, 3500);
+    const intervalId = setInterval(pollIncomingBilans, 3 * 60 * 1000);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(intervalId);
+      if (mailToastTimerRef.current) clearTimeout(mailToastTimerRef.current);
+    };
+  }, [appUnlocked, licenseInfo?.isLicensed, showMailPocketToast, enqueueMailPocketConfirmations]);
 
   // Configuration du dossier de sauvegarde local au 1er lancement
   const [showFolderSetup, setShowFolderSetup] = useState(() => !isBackupFolderConfigured());
@@ -761,8 +872,31 @@ export default function App() {
       triggerImmediateAutoBackup('sauvegarde_fiche_patient');
 
       if (isNewPatient) {
-        // Redirection directe vers le bloc consultation pour effectuer une nouvelle consultation
         const createdRecord = { ...patientData, id: savedId };
+        if (pendingNewPatientReport) {
+          const pending = pendingNewPatientReport;
+          setPendingNewPatientReport(null);
+          try {
+            await archiveReportToPatient(
+              pending.report,
+              createdRecord,
+              mailPocketDoctorEmail,
+              pending.preloadedPdfDataUrl || null
+            );
+            const rKey = getReportUniqueKey(pending.report);
+            setMailPocketConfirmQueue(prev => prev.filter(item => getReportUniqueKey(item.report) !== rKey));
+            showMailPocketToast(
+              `✅ Patient créé et bilan archivé dans le dossier de ${createdRecord.nom} ${createdRecord.prenom}`,
+              createdRecord
+            );
+            setSelectedPatient(createdRecord);
+            setActiveTab('patients');
+            return;
+          } catch (archiveErr) {
+            alert(`Patient créé, mais erreur d'archivage du bilan : ${archiveErr.message}`);
+          }
+        }
+        // Redirection directe vers le bloc consultation pour effectuer une nouvelle consultation
         setSelectedPatient(createdRecord);
         startConsultationSession({ patient: createdRecord });
       }
@@ -1070,7 +1204,21 @@ export default function App() {
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
             <span style={{ fontSize: '1.2rem' }}>🛠️</span>
             <div>
-              <div>Outils</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span>Outils</span>
+                {mailPocketConfirmQueue.length > 0 && (
+                  <span style={{
+                    background: '#f59e0b',
+                    color: '#0f172a',
+                    fontSize: '0.68rem',
+                    fontWeight: 800,
+                    padding: '1px 6px',
+                    borderRadius: '999px'
+                  }}>
+                    {mailPocketConfirmQueue.length}
+                  </span>
+                )}
+              </div>
               <div style={{ fontSize: '0.7rem', color: '#64748b' }}>DocPocket Suite Clinique</div>
             </div>
           </div>
@@ -1139,9 +1287,23 @@ export default function App() {
               }}
             >
               <span>✉️</span>
-              <div>
-                <div>MailPocket Pro</div>
-                <div style={{ fontSize: '0.65rem', color: '#64748b' }}>Résultats & Messagerie</div>
+              <div style={{ flex: 1 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                  <span>MailPocket Pro</span>
+                  {mailPocketConfirmQueue.length > 0 && (
+                    <span style={{
+                      background: '#f59e0b',
+                      color: '#0f172a',
+                      fontSize: '0.65rem',
+                      fontWeight: 800,
+                      padding: '1px 6px',
+                      borderRadius: '999px'
+                    }}>
+                      {mailPocketConfirmQueue.length}
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: '0.65rem', color: '#64748b' }}>Bilans & Messagerie</div>
               </div>
             </button>
 
@@ -1490,6 +1652,67 @@ export default function App() {
         }}>
           <span style={{ fontSize: '1.3rem' }}>🩺</span>
           <span>{practitionerToast}</span>
+        </div>
+      )}
+
+      {/* Toast MailPocket Pro (archivage automatique ou confirmé dans le dossier patient) */}
+      {mailPocketToast && (
+        <div style={{
+          position: 'fixed',
+          top: practitionerToast ? '76px' : '20px',
+          right: '20px',
+          zIndex: 99998,
+          background: '#003399',
+          color: '#fff',
+          padding: '12px 16px',
+          borderRadius: '12px',
+          boxShadow: '0 12px 32px rgba(0,0,0,0.55)',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '12px',
+          border: '1px solid #60a5fa',
+          maxWidth: '460px',
+          fontSize: '0.86rem',
+          fontWeight: 600
+        }}>
+          <span>{mailPocketToast.message}</span>
+          {mailPocketToast.patient && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedPatient(mailPocketToast.patient);
+                setActiveTab('patients');
+                setMailPocketToast(null);
+              }}
+              style={{
+                background: '#fff',
+                color: '#003399',
+                border: 'none',
+                borderRadius: '6px',
+                padding: '4px 10px',
+                fontWeight: 800,
+                fontSize: '0.76rem',
+                cursor: 'pointer',
+                whiteSpace: 'nowrap'
+              }}
+            >
+              Ouvrir dossier
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setMailPocketToast(null)}
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: '#dbeafe',
+              cursor: 'pointer',
+              fontSize: '1rem',
+              padding: '0 4px'
+            }}
+          >
+            ✕
+          </button>
         </div>
       )}
 
@@ -3081,6 +3304,11 @@ export default function App() {
               onOpenConsultation={(pat) => {
                 startConsultationSession({ patient: pat });
               }}
+              onRequestConfirmReports={(items) => enqueueMailPocketConfirmations(items)}
+              onOpenPatientDossier={(pat) => {
+                setSelectedPatient(pat);
+                setActiveTab('patients');
+              }}
             />
           )}
 
@@ -3258,7 +3486,7 @@ export default function App() {
         <PatientModal
           patient={editingPatient}
           existingPatients={patients}
-          onClose={() => { setShowModal(false); setEditingPatient(null); }}
+          onClose={() => { setShowModal(false); setEditingPatient(null); setPendingNewPatientReport(null); }}
           onSave={handleSavePatient}
           onSwitchToExisting={(foundPatient) => {
             setShowModal(false);
@@ -3416,6 +3644,39 @@ export default function App() {
         <AboutUpdateModal
           isOpen={showAboutModal}
           onClose={() => setShowAboutModal(false)}
+        />
+      )}
+
+      {/* Modal Confirmation Affectation Bilan MailPocket Pro (si doute ou ambiguïté) */}
+      {mailPocketConfirmQueue.length > 0 && !pendingNewPatientReport && (
+        <MailPocketConfirmModal
+          isOpen={mailPocketConfirmQueue.length > 0 && !pendingNewPatientReport}
+          queue={mailPocketConfirmQueue}
+          allPatients={patients}
+          doctorEmail={mailPocketDoctorEmail}
+          onArchived={(report, targetPatient) => {
+            const rKey = getReportUniqueKey(report);
+            setMailPocketConfirmQueue(prev => prev.filter(item => getReportUniqueKey(item.report) !== rKey));
+            showMailPocketToast(
+              `✅ Bilan archivé dans le dossier de ${targetPatient.nom} ${targetPatient.prenom}`,
+              targetPatient
+            );
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('docpocket_document_synced', { detail: { patientId: targetPatient.id } }));
+            }
+          }}
+          onSnooze={(report) => {
+            snoozeMailPocketReport(report);
+            const rKey = getReportUniqueKey(report);
+            setMailPocketConfirmQueue(prev => prev.filter(item => getReportUniqueKey(item.report) !== rKey));
+          }}
+          onCreateNewPatient={(report, presetFields, preloadedPdfDataUrl) => {
+            setPendingNewPatientReport({ report, preloadedPdfDataUrl: preloadedPdfDataUrl || null });
+            handleOpenAddModal(presetFields || null);
+          }}
+          onCloseAll={() => {
+            setMailPocketConfirmQueue([]);
+          }}
         />
       )}
       </Suspense>

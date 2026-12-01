@@ -21,6 +21,7 @@ import {
   copyPatientFromColleague,
   formatDoctorDisplayName
 } from '../services/practitionerService';
+import { dataUrlToBlobUrl } from '../services/mailPocketService';
 
 function PatientDetail({ 
   patient, 
@@ -50,6 +51,7 @@ function PatientDetail({
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [showCertifModal, setShowCertifModal] = useState(false);
   const [previewDoc, setPreviewDoc] = useState(null);
+  const [aiPreviewDoc, setAiPreviewDoc] = useState(null);
   const [uploadingDoc, setUploadingDoc] = useState(false);
   const fileInputRef = useRef(null);
 
@@ -1305,6 +1307,33 @@ function PatientDetail({
                       <span style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
                         Ajouté le {docItem.date} {isPdf ? '• Document PDF' : '• Image clinique'}
                       </span>
+                      {docItem.source === 'mailpocket_pro' && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '4px' }}>
+                          <span style={{
+                            fontSize: '0.68rem',
+                            fontWeight: 700,
+                            padding: '2px 7px',
+                            borderRadius: '999px',
+                            background: 'rgba(0, 51, 153, 0.32)',
+                            border: '1px solid rgba(56, 189, 248, 0.45)',
+                            color: '#93c5fd'
+                          }}>
+                            🔬 MailPocket Pro
+                          </span>
+                          {docItem.sender && (
+                            <span style={{
+                              fontSize: '0.68rem',
+                              color: '#cbd5e1',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              maxWidth: '180px'
+                            }} title={docItem.sender}>
+                              {docItem.sender}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -1337,9 +1366,18 @@ function PatientDetail({
                       type="button"
                       onClick={() => {
                         if (isPdf) {
-                          const w = window.open('', '_blank');
-                          if (w) {
-                            w.document.write(`<iframe src="${docItem.dataUrl}" style="border:none; width:100%; height:100%; position:fixed; inset:0;"></iframe>`);
+                          const blobUrl = dataUrlToBlobUrl(docItem.dataUrl);
+                          if (blobUrl) {
+                            const w = window.open(blobUrl, '_blank');
+                            if (!w) {
+                              alert("Autorisez les pop-ups pour ouvrir le document PDF.");
+                            }
+                            setTimeout(() => { try { URL.revokeObjectURL(blobUrl); } catch { /* noop */ } }, 60000);
+                          } else {
+                            const w = window.open('', '_blank');
+                            if (w) {
+                              w.document.write(`<iframe src="${docItem.dataUrl}" style="border:none; width:100%; height:100%; position:fixed; inset:0;"></iframe>`);
+                            }
                           }
                         } else {
                           setPreviewDoc(docItem);
@@ -1364,6 +1402,26 @@ function PatientDetail({
                       <span>👁️</span>
                       <span>Ouvrir</span>
                     </button>
+
+                    {docItem.aiInterpretation && (
+                      <button
+                        type="button"
+                        onClick={() => setAiPreviewDoc(docItem)}
+                        style={{
+                          padding: '6px 10px',
+                          borderRadius: '6px',
+                          background: 'rgba(0, 51, 153, 0.25)',
+                          border: '1px solid rgba(96, 165, 250, 0.45)',
+                          color: '#bfdbfe',
+                          fontSize: '0.78rem',
+                          fontWeight: 600,
+                          cursor: 'pointer'
+                        }}
+                        title="Lire la synthèse IA MailPocket"
+                      >
+                        🧠 IA
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -1446,6 +1504,81 @@ function PatientDetail({
                 alt={previewDoc.name}
                 style={{ maxWidth: '100%', maxHeight: '72vh', objectFit: 'contain', borderRadius: '8px' }}
               />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Synthèse IA MailPocket Pro */}
+      {aiPreviewDoc && (
+        <div
+          onClick={() => setAiPreviewDoc(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.9)',
+            backdropFilter: 'blur(6px)',
+            zIndex: 100000,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '20px'
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: '#0f172a',
+              border: '1px solid #003399',
+              borderRadius: '14px',
+              width: '100%',
+              maxWidth: '720px',
+              maxHeight: '85vh',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              boxShadow: '0 25px 60px rgba(0,0,0,0.85)'
+            }}
+          >
+            <div style={{
+              background: '#003399',
+              padding: '14px 18px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              color: '#fff'
+            }}>
+              <div>
+                <div style={{ fontWeight: 700, fontSize: '1rem' }}>🧠 Synthèse IA — {aiPreviewDoc.name}</div>
+                <div style={{ fontSize: '0.76rem', color: '#dbeafe' }}>
+                  {aiPreviewDoc.sender || 'MailPocket Pro'} • {aiPreviewDoc.date}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAiPreviewDoc(null)}
+                style={{
+                  background: 'rgba(255,255,255,0.16)',
+                  border: 'none',
+                  color: '#fff',
+                  borderRadius: '8px',
+                  padding: '6px 10px',
+                  cursor: 'pointer',
+                  fontWeight: 700
+                }}
+              >
+                ✕
+              </button>
+            </div>
+            <div style={{
+              padding: '18px',
+              overflowY: 'auto',
+              color: '#e2e8f0',
+              fontSize: '0.9rem',
+              lineHeight: 1.6,
+              whiteSpace: 'pre-wrap'
+            }}>
+              {aiPreviewDoc.aiInterpretation}
             </div>
           </div>
         </div>
