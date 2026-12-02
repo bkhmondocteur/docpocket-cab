@@ -1,0 +1,12 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "bridge_signals": {
+      "$room": {
+        ".read": true,
+        ".write": "newData.hasChildren(['sourceDeviceId', 'timestamp', 'type']) && newData.child('sourceDeviceId').isString() && newData.child('timestamp').isNumber() && newData.child('type').isString()"
+      }
+    }
+  }
+}

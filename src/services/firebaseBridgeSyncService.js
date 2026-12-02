@@ -307,6 +307,49 @@ const FIRESTORE_CONFIG = {
   base: 'https://firestore.googleapis.com/v1/projects/docpocket-rdv/databases/(default)/documents'
 };
 
+const RTDB_SIGNALS_BASE = 'https://docpocket-rdv-default-rtdb.europe-west1.firebasedatabase.app/bridge_signals';
+const LAST_RTDB_SIGNAL_TS_KEY = 'docpocket_rtdb_last_signal_ts';
+let lastProcessedRtdbSignalTs = Number(localStorage.getItem(LAST_RTDB_SIGNAL_TS_KEY)) || 0;
+
+/**
+ * Envoie un signal temps réel (< 300 octets) vers Firebase RTDB après une modification locale
+ * afin que les autres appareils connectés se synchronisent immédiatement (0 polling périodique).
+ */
+export async function publishRealtimeWakeSignal(payload = {}) {
+  const cfg = getFirebaseBridgeConfig();
+  if (!cfg.enabled) return;
+
+  const room = getBridgeChannelKey();
+  const ts = Number(payload.timestamp) || Date.now();
+  const signalObj = {
+    type: String(payload.type || 'DATA_CHANGED'),
+    action: String(payload.action || ''),
+    entityType: String(payload.entityType || ''),
+    patientId: payload.patientId ? String(payload.patientId) : '',
+    patientName: payload.patientName ? String(payload.patientName) : '',
+    fileId: payload.fileId ? String(payload.fileId) : '',
+    deltaId: payload.deltaId ? String(payload.deltaId) : '',
+    sourceDeviceId: getOrCreateDeviceId(),
+    sourceDeviceName: getDeviceDisplayName(),
+    timestamp: ts
+  };
+
+  if (ts > lastProcessedRtdbSignalTs) {
+    lastProcessedRtdbSignalTs = ts;
+    try { localStorage.setItem(LAST_RTDB_SIGNAL_TS_KEY, String(ts)); } catch (e) {}
+  }
+
+  try {
+    await fetch(`${RTDB_SIGNALS_BASE}/${encodeURIComponent(room)}.json`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(signalObj)
+    });
+  } catch (e) {
+    // Silencieux si hors-ligne : la sauvegarde locale et Firestore restent prioritaires
+  }
+}
+
 export const DEFAULT_PUBLIC_TUNNEL_URL = 'https://firestore.googleapis.com';
 export const DEFAULT_LOCAL_WIFI_URL = 'https://firestore.googleapis.com';
 
@@ -632,6 +675,11 @@ export async function uploadBackupToBridge(backupData, reason = 'auto_sync', for
   await firebaseFetch('signals/latest', {
     method: 'PUT',
     body: JSON.stringify(signal)
+  });
+
+  publishRealtimeWakeSignal({
+    type: 'NEW_BACKUP_AVAILABLE',
+    timestamp
   });
 
   localStorage.setItem(LAST_SYNC_KEY, String(timestamp));
@@ -1429,6 +1477,14 @@ export async function syncSinglePatientToBridge(patientId) {
     body: patientUpdateSignal
   });
 
+  publishRealtimeWakeSignal({
+    type: 'PATIENT_BUNDLE_UPDATED',
+    action: 'save_patient_bundle',
+    patientId: String(patientId),
+    patientName: patientUpdateSignal.patientName,
+    timestamp
+  });
+
   notifyBridgeSubscribers({
     type: 'SYNC_COMPLETE',
     isGranular: true,
@@ -1464,6 +1520,13 @@ export async function deletePatientFromBridge(patientId) {
   });
 
   await firebaseFetch(`patient_bundles/${patientId}`, { method: 'DELETE' }).catch(() => {});
+
+  publishRealtimeWakeSignal({
+    type: 'PATIENT_DELETED',
+    action: 'delete_patient',
+    patientId: String(patientId),
+    timestamp
+  });
 }
 
 /**
@@ -1519,6 +1582,13 @@ export async function transmitHeavyFileViaBridge(doc) {
     body: signal
   });
 
+  publishRealtimeWakeSignal({
+    type: 'HEAVY_FILE_AVAILABLE',
+    fileId,
+    patientId: String(doc.patientId),
+    timestamp: signal.timestamp
+  });
+
   notifyBridgeSubscribers({
     type: 'HEAVY_FILE_SENT',
     fileName: doc.name,
@@ -1559,6 +1629,14 @@ export async function broadcastLocalDelta(action, entityType, data) {
     await firebaseFetch('delta/latest', {
       method: 'PUT',
       body: JSON.stringify(deltaPayload)
+    });
+
+    publishRealtimeWakeSignal({
+      type: 'DELTA_UPDATED',
+      action,
+      entityType,
+      deltaId,
+      timestamp
     });
   } catch (err) {
     console.warn("Erreur diffusion micro-delta pont:", err.message);
@@ -1925,6 +2003,141 @@ function markInitialBridgeSyncDone() {
   } catch (e) {}
 }
 
+let isProcessingWakeSignal = false;
+
+/**
+ * Traite instantanément un signal poussé via Firebase RTDB EventSource
+ * lorsqu'une autre plateforme vient d'effectuer une modification.
+ */
+export async function handleRealtimeWakeSignal(signal) {
+  if (!signal || typeof signal !== 'object') return;
+  if (!signal.timestamp || !signal.sourceDeviceId) return;
+
+  const myDeviceId = getOrCreateDeviceId();
+  if (signal.sourceDeviceId === myDeviceId) return;
+
+  const ts = Number(signal.timestamp) || 0;
+  if (ts <= lastProcessedRtdbSignalTs) return;
+
+  lastProcessedRtdbSignalTs = ts;
+  try { localStorage.setItem(LAST_RTDB_SIGNAL_TS_KEY, String(ts)); } catch (e) {}
+  markInitialBridgeSyncDone();
+
+  if (isProcessingWakeSignal || Date.now() < quotaCooldownUntil) return;
+  isProcessingWakeSignal = true;
+
+  try {
+    if (signal.type === 'PATIENT_BUNDLE_UPDATED' && signal.patientId) {
+      const incomingBundle = await firebaseFetch(`patient_bundles/${signal.patientId}`);
+      if (incomingBundle) {
+        await applyIncomingPatientBundle(incomingBundle);
+        notifyBridgeSubscribers({
+          type: 'SYNC_COMPLETE',
+          isGranular: true,
+          patientId: signal.patientId,
+          message: `✓ Fiche de ${signal.patientName || 'Patient'} synchronisée en direct !`
+        });
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('docpocket_patient_synced', {
+            detail: { patientId: signal.patientId }
+          }));
+        }
+      }
+      return;
+    }
+
+    if (signal.type === 'PATIENT_DELETED' && signal.patientId) {
+      setSyncImporting(true);
+      try {
+        await deletePatientById(signal.patientId);
+      } finally {
+        setSyncImporting(false);
+      }
+      return;
+    }
+
+    if (signal.type === 'HEAVY_FILE_AVAILABLE' && signal.fileId) {
+      const heavyDoc = await firebaseFetch(`heavy_transfers/${signal.fileId}`);
+      if (heavyDoc && heavyDoc.dataUrl) {
+        await savePatientDocument({
+          id: heavyDoc.fileId,
+          patientId: heavyDoc.patientId,
+          name: heavyDoc.name,
+          type: heavyDoc.type,
+          date: heavyDoc.date,
+          dataUrl: heavyDoc.dataUrl
+        });
+        await firebaseFetch(`heavy_transfers/${signal.fileId}`, { method: 'DELETE' }).catch(() => {});
+        notifyBridgeSubscribers({
+          type: 'HEAVY_FILE_RECEIVED',
+          fileId: heavyDoc.fileId,
+          patientId: heavyDoc.patientId,
+          fileName: heavyDoc.name,
+          message: `✓ Fichier médical "${heavyDoc.name}" reçu et enregistré en local.`
+        });
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('docpocket_document_synced', {
+            detail: { patientId: heavyDoc.patientId, fileId: heavyDoc.fileId }
+          }));
+        }
+      }
+      return;
+    }
+
+    if (signal.type === 'DELTA_UPDATED') {
+      const latestDelta = await firebaseFetch('delta/latest');
+      if (latestDelta) {
+        await handleIncomingDelta(latestDelta);
+      }
+      return;
+    }
+
+    if (signal.type === 'NEW_BACKUP_AVAILABLE' || signal.type === 'SMS_LICENSE_UPDATED') {
+      const latestSignal = await firebaseFetch('signals/latest');
+      if (latestSignal) {
+        await handleIncomingSignal(latestSignal);
+      }
+      return;
+    }
+
+    await checkBridgeSignal(true);
+  } catch (err) {
+    console.warn('Erreur réception signal temps réel Firebase:', err.message);
+  } finally {
+    isProcessingWakeSignal = false;
+  }
+}
+
+function startBridgeRealtimeStream() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  if (typeof EventSource === 'undefined') return;
+
+  const room = getBridgeChannelKey();
+  const streamUrl = `${RTDB_SIGNALS_BASE}/${encodeURIComponent(room)}.json`;
+
+  try {
+    eventSource = new EventSource(streamUrl);
+    const onRtdbEvent = (evt) => {
+      try {
+        const parsed = JSON.parse(evt.data);
+        if (parsed && parsed.data && typeof parsed.data === 'object') {
+          handleRealtimeWakeSignal(parsed.data);
+        }
+      } catch (e) {}
+    };
+    eventSource.addEventListener('put', onRtdbEvent);
+    eventSource.addEventListener('patch', onRtdbEvent);
+    eventSource.onerror = () => {
+      // EventSource gère sa reconnexion automatiquement sans consommer de quota Firestore
+    };
+  } catch (e) {
+    // Silencieux si EventSource indisponible dans l'environnement
+  }
+}
+
 /**
  * Force une vérification immédiate du pont Firebase (appelée par le témoin au clic ou lors de la 1ère installation)
  */
@@ -1934,19 +2147,23 @@ export function triggerBridgeCheck() {
 }
 
 /**
- * Démarre le pont Firebase en mode ultra-économe :
- * - Synchronisation unique lors de la première installation
- * - Ensuite, uniquement à la suite d'une modification locale (0 polling périodique)
+ * Démarre le pont Firebase en mode événementiel temps réel :
+ * - Synchronisation initiale unique lors de la 1ère installation
+ * - Écoute passive EventSource (0 lecture Firestore au repos) réveillée uniquement lorsqu'une autre plateforme envoie un signal de modification
+ * - Envoi immédiat d'un signal vers Firebase après chaque modification locale
  */
 export function startBridgeListener() {
   stopBridgeListener();
   const cfg = getFirebaseBridgeConfig();
   if (!cfg.enabled) return;
 
-  // 1. Abonnement événementiel : envoie vers Firebase uniquement après chaque modification locale
+  // 1. Abonnement aux modifications locales -> envoie données + signal Firebase
   initBridgeDeltaSync();
 
-  // 2. Première installation uniquement : une seule vérification initiale, sans aucune boucle répétée
+  // 2. Écoute passive des signaux émis par les autres plateformes (0 polling Firestore)
+  startBridgeRealtimeStream();
+
+  // 3. Première installation uniquement : une seule vérification initiale
   if (!hasCompletedInitialBridgeSync()) {
     checkBridgeSignal(true)
       .then(() => {
@@ -1984,10 +2201,11 @@ export async function syncSmsLicenseDirectlyToBridge() {
     if (!lic) return;
     const deviceId = getOrCreateDeviceId();
     const deviceName = getDeviceDisplayName();
+    const timestamp = Date.now();
 
     const signal = {
       type: 'SMS_LICENSE_UPDATED',
-      timestamp: Date.now(),
+      timestamp,
       sourceDeviceId: deviceId,
       sourceDeviceName: deviceName,
       isMobile: isMobileDevice(),
@@ -1997,6 +2215,11 @@ export async function syncSmsLicenseDirectlyToBridge() {
     await firebaseFetch('signals/latest', {
       method: 'PUT',
       body: JSON.stringify(signal)
+    });
+
+    publishRealtimeWakeSignal({
+      type: 'SMS_LICENSE_UPDATED',
+      timestamp
     });
   } catch (e) {
     // Silencieux si hors-ligne
