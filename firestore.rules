@@ -1,0 +1,216 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Firebase Project: docpocket-rdv
+// ===============================================================
+//
+// IMPORTANT ARCHITECTURE NOTE:
+// DocPocket Cab (src/services/firebaseBridgeSyncService.js) communicates
+// directly via the Cloud Firestore REST API using only the Web API Key
+// (request.auth == null). DocPocket SMS RDV (Android fallback) may also
+// read/write `rendezvous` and `devices` without Firebase Auth.
+//
+// These rules remove the 30-day test-mode expiration timestamp while
+// preserving 100% compatibility for those three collections, enforcing
+// strict type/size/schema bounds and denying everything else by default.
+//
+// Collection: bridge_sync
+// Document ID: {docId} — `${room}_${subName}`, length 6..180 chars
+// Operations: get, create, update, delete ONLY (collection `list` is DENIED
+//             to block enumeration/scraping of all medical cabinet rooms).
+// Fields:
+//   - payload: string (required, 0..1,000,000 chars) - serialized sync payload
+//   - updatedAt: string (required, 1..64 chars) - ISO 8601 timestamp string
+//   - room: string (optional, 3..128 chars) - cabinet room key (omitted by ping)
+//
+// Collection: rendezvous
+// Document ID: {docId} — length 1..180 chars
+// Operations: read (get, list), create, update, delete (Android SMS RDV fallback)
+// Fields (type/size checked when present; max 30 keys per document):
+//   - nomPatient (string <= 200), telephone (string <= 40),
+//     dateRdv (string <= 32), heureRdv (string <= 16),
+//     texteSms (string <= 1000), language (string <= 16),
+//     doctorId (string 1..128), doctorName (string <= 128),
+//     targetFcmToken (string <= 512), source (string <= 64)
+//   - smsEnvoye (bool), immediate (bool)
+//   - reminderTimestamp (number), localId (number)
+//
+// Collection: devices
+// Document ID: {docId} — doctorId, length 1..180 chars
+// Operations: read (get, list), create, update, delete (Android SMS RDV fallback)
+// Fields (type/size checked when present; max 30 keys per document):
+//   - doctorId (string 1..128), docId (string 1..128),
+//     doctorName (string <= 128), deviceModel (string <= 128),
+//     androidVersion (string <= 32), fcmToken (string <= 512),
+//     licenseKey (string <= 128)
+//   - isLicensed (bool), licenseActive (bool)
+//   - lastUpdated (number | string | timestamp)
+//
+// All other collections and subcollections: DENIED by default.
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function validStringLength(data, field, minLen, maxLen) {
+      return (field in data) &&
+        data[field] is string &&
+        data[field].size() >= minLen &&
+        data[field].size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+        (data[field] is string &&
+         data[field].size() >= minLen &&
+         data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalStringOrNull(data, field, minLen, maxLen) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is string &&
+         data[field].size() >= minLen &&
+         data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalBoolOrNull(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        data[field] is bool;
+    }
+
+    function isValidOptionalNumberOrNull(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        data[field] is number;
+    }
+
+    function isValidBridgeDocId(docId) {
+      return docId is string && docId.size() >= 6 && docId.size() <= 180;
+    }
+
+    function isValidGeneralDocId(docId) {
+      return docId is string && docId.size() >= 1 && docId.size() <= 180;
+    }
+
+    // ===============================================================
+    // Domain Validators (Enforced on BOTH create and update)
+    // ===============================================================
+
+    function isValidBridgeSyncDoc(data) {
+      return hasOnlyAllowedFields(['payload', 'updatedAt', 'room']) &&
+        hasRequiredFields(['payload', 'updatedAt']) &&
+        validStringLength(data, 'payload', 0, 1000000) &&
+        validStringLength(data, 'updatedAt', 1, 64) &&
+        isValidOptionalString(data, 'room', 3, 128);
+    }
+
+    function isValidRendezvousDoc(data) {
+      return data.keys().size() >= 1 &&
+        data.keys().size() <= 30 &&
+        isValidOptionalStringOrNull(data, 'nomPatient', 0, 200) &&
+        isValidOptionalStringOrNull(data, 'telephone', 0, 40) &&
+        isValidOptionalStringOrNull(data, 'dateRdv', 0, 32) &&
+        isValidOptionalStringOrNull(data, 'heureRdv', 0, 16) &&
+        isValidOptionalStringOrNull(data, 'texteSms', 0, 1000) &&
+        isValidOptionalStringOrNull(data, 'language', 0, 16) &&
+        isValidOptionalStringOrNull(data, 'doctorId', 1, 128) &&
+        isValidOptionalStringOrNull(data, 'doctorName', 0, 128) &&
+        isValidOptionalStringOrNull(data, 'targetFcmToken', 0, 512) &&
+        isValidOptionalStringOrNull(data, 'source', 0, 64) &&
+        isValidOptionalBoolOrNull(data, 'smsEnvoye') &&
+        isValidOptionalBoolOrNull(data, 'immediate') &&
+        isValidOptionalNumberOrNull(data, 'reminderTimestamp') &&
+        isValidOptionalNumberOrNull(data, 'localId');
+    }
+
+    function isValidDeviceDoc(data) {
+      return data.keys().size() >= 1 &&
+        data.keys().size() <= 30 &&
+        isValidOptionalStringOrNull(data, 'doctorId', 1, 128) &&
+        isValidOptionalStringOrNull(data, 'docId', 1, 128) &&
+        isValidOptionalStringOrNull(data, 'doctorName', 0, 128) &&
+        isValidOptionalStringOrNull(data, 'deviceModel', 0, 128) &&
+        isValidOptionalStringOrNull(data, 'androidVersion', 0, 32) &&
+        isValidOptionalStringOrNull(data, 'fcmToken', 0, 512) &&
+        isValidOptionalStringOrNull(data, 'licenseKey', 0, 128) &&
+        isValidOptionalBoolOrNull(data, 'isLicensed') &&
+        isValidOptionalBoolOrNull(data, 'licenseActive') &&
+        (!('lastUpdated' in data) ||
+         data.lastUpdated == null ||
+         data.lastUpdated is number ||
+         data.lastUpdated is string ||
+         data.lastUpdated is timestamp);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // DocPocket Cab hybrid sync bridge (PC <-> Mobile via Firestore REST API)
+    // Direct document access only; collection `list` is blocked to prevent scraping.
+    match /bridge_sync/{docId} {
+      allow get: if isValidBridgeDocId(docId);
+      allow list: if false;
+      allow create: if isValidBridgeDocId(docId) && isValidBridgeSyncDoc(request.resource.data);
+      allow update: if isValidBridgeDocId(docId) && isValidBridgeSyncDoc(request.resource.data);
+      allow delete: if isValidBridgeDocId(docId);
+    }
+
+    // DocPocket SMS RDV fallback collection (appointments)
+    match /rendezvous/{docId} {
+      allow get: if isValidGeneralDocId(docId);
+      allow list: if true;
+      allow create: if isValidGeneralDocId(docId) && isValidRendezvousDoc(request.resource.data);
+      allow update: if isValidGeneralDocId(docId) && isValidRendezvousDoc(request.resource.data);
+      allow delete: if isValidGeneralDocId(docId);
+    }
+
+    // DocPocket SMS RDV fallback collection (registered Android devices)
+    match /devices/{docId} {
+      allow get: if isValidGeneralDocId(docId);
+      allow list: if true;
+      allow create: if isValidGeneralDocId(docId) && isValidDeviceDoc(request.resource.data);
+      allow update: if isValidGeneralDocId(docId) && isValidDeviceDoc(request.resource.data);
+      allow delete: if isValidGeneralDocId(docId);
+    }
+
+    // ===============================================================
+    // Default Deny Everything Else
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

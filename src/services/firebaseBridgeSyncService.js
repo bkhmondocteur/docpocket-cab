@@ -332,6 +332,10 @@ export async function firebaseFetch(path, options = {}) {
     try {
       const res = await fetch(url, { headers: { 'Content-Type': 'application/json' } });
       if (res.status === 404) return null;
+      if (res.status === 429) {
+        quotaCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
+        throw new Error('Quota Firestore temporairement saturé (HTTP 429)');
+      }
       if (!res.ok) {
         throw new Error(`Erreur Firestore HTTP ${res.status}`);
       }
@@ -368,6 +372,9 @@ export async function firebaseFetch(path, options = {}) {
       body
     });
 
+    if (res.status === 429) {
+      quotaCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
+    }
     if (!res.ok) {
       const errTxt = await res.text().catch(() => '');
       throw new Error(`Erreur écriture Firestore HTTP ${res.status}: ${errTxt}`);
@@ -400,7 +407,8 @@ export async function testFirebaseBridgeConnection(customConfig = null) {
     const body = JSON.stringify({
       fields: {
         payload: { stringValue: JSON.stringify({ ping: Date.now(), device: getDeviceDisplayName() }) },
-        updatedAt: { stringValue: new Date().toISOString() }
+        updatedAt: { stringValue: new Date().toISOString() },
+        room: { stringValue: room }
       }
     });
 
@@ -1105,6 +1113,9 @@ export async function checkAndPullExistingBackup(onProgress = () => {}) {
 
 let eventSource = null;
 let pollTimer = null;
+let quotaCooldownUntil = 0;
+const ACTIVE_POLL_INTERVAL_MS = 30000;
+const QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
 const bridgeSubscribers = new Set();
 let isHandlingSync = false;
 
@@ -1789,9 +1800,11 @@ let isCheckingSignal = false;
 /**
  * Vérifie périodiquement s'il y a un nouveau signal (granulaire, pont éphémère ou delta)
  */
-async function checkBridgeSignal() {
+async function checkBridgeSignal(force = false) {
   const cfg = getFirebaseBridgeConfig();
   if (!cfg.enabled || isCheckingSignal) return;
+  if (!force && Date.now() < quotaCooldownUntil) return;
+  if (!force && typeof document !== 'undefined' && document.hidden) return;
 
   isCheckingSignal = true;
   const myDeviceId = getOrCreateDeviceId();
@@ -1894,7 +1907,9 @@ async function checkBridgeSignal() {
 }
 
 function onWindowWakeup() {
-  checkBridgeSignal();
+  if (Date.now() >= quotaCooldownUntil) {
+    checkBridgeSignal(true);
+  }
 }
 
 function onVisibilityChange() {
@@ -1903,18 +1918,18 @@ function onVisibilityChange() {
       if (pendingIdleSignal) {
         executePendingSignalWhenIdle();
       }
-      // Mode veille économe : scrutation ralentie à 15s en arrière-plan
+      // Pause totale des requêtes Firestore en arrière-plan pour préserver le quota gratuit Spark
       if (pollTimer) {
         clearInterval(pollTimer);
-        pollTimer = setInterval(checkBridgeSignal, 15000);
+        pollTimer = null;
       }
     } else {
-      // Réveil immédiat : vérification instantanée à 0 seconde puis scrutation ultra-réactive à 3.5s
-      checkBridgeSignal();
-      if (pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = setInterval(checkBridgeSignal, 3500);
+      // Réveil immédiat : vérification instantanée à 0 seconde puis scrutation économe (30s)
+      if (Date.now() >= quotaCooldownUntil) {
+        checkBridgeSignal(true);
       }
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(() => checkBridgeSignal(false), ACTIVE_POLL_INTERVAL_MS);
     }
   }
 }
@@ -1923,7 +1938,8 @@ function onVisibilityChange() {
  * Force une vérification immédiate du pont Firebase (appelée par le témoin au clic)
  */
 export function triggerBridgeCheck() {
-  return checkBridgeSignal();
+  quotaCooldownUntil = 0;
+  return checkBridgeSignal(true);
 }
 
 /**
@@ -1937,11 +1953,12 @@ export function startBridgeListener() {
   // Initialisation de la micro-synchronisation delta automatique sur changements locaux
   initBridgeDeltaSync();
 
-  // 1. Première vérification immédiate
-  checkBridgeSignal();
-
-  // 2. Scrutation régulière ultra-réactive toutes les 3.5 secondes
-  pollTimer = setInterval(checkBridgeSignal, 3500);
+  // 1. Première vérification immédiate si l'onglet est visible
+  if (typeof document === 'undefined' || !document.hidden) {
+    checkBridgeSignal(true);
+    // 2. Scrutation économe toutes les 30s (réduit la consommation Spark de ~96 %)
+    pollTimer = setInterval(() => checkBridgeSignal(false), ACTIVE_POLL_INTERVAL_MS);
+  }
 
   // 3. Écouteurs de réveil instantané (déverrouillage téléphone, focus onglet, retour en ligne)
   if (typeof window !== 'undefined') {
