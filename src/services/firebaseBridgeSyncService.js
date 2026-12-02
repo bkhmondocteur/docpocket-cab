@@ -1832,42 +1832,29 @@ export function initBridgeDeltaSync() {
     if (!cfg.enabled) return;
 
     // 1. Synchronisation granulaire patient (immédiate et groupée par patient)
+    let handledGranularly = false;
     if (action === 'save_patient') {
       const pid = details.id || details.data?.id;
-      if (pid) queuePatientSync(pid);
+      if (pid) { queuePatientSync(pid); handledGranularly = true; }
     } else if (action === 'delete_patient') {
       const pid = details.id || details.data?.id;
-      if (pid) deletePatientFromBridge(pid);
-    } else if (action === 'save_consultation') {
+      if (pid) { deletePatientFromBridge(pid); handledGranularly = true; }
+    } else if (action === 'save_consultation' || action === 'delete_consultation') {
       const pid = details.patientId || details.data?.patientId;
-      if (pid) queuePatientSync(pid);
-    } else if (action === 'delete_consultation') {
-      const pid = details.patientId || details.data?.patientId;
-      if (pid) queuePatientSync(pid);
-    } else if (action === 'save_prescription') {
+      if (pid) { queuePatientSync(pid); handledGranularly = true; }
+    } else if (
+      action === 'save_prescription' || action === 'delete_prescription' ||
+      action === 'save_invoice' || action === 'delete_invoice' ||
+      action === 'save_certificate' || action === 'delete_certificate'
+    ) {
       const pid = details.data?.patientId;
-      if (pid) queuePatientSync(pid);
-    } else if (action === 'delete_prescription') {
-      const pid = details.data?.patientId;
-      if (pid) queuePatientSync(pid);
-    } else if (action === 'save_invoice') {
-      const pid = details.data?.patientId;
-      if (pid) queuePatientSync(pid);
-    } else if (action === 'delete_invoice') {
-      const pid = details.data?.patientId;
-      if (pid) queuePatientSync(pid);
-    } else if (action === 'save_certificate') {
-      const pid = details.data?.patientId;
-      if (pid) queuePatientSync(pid);
-    } else if (action === 'delete_certificate') {
-      const pid = details.data?.patientId;
-      if (pid) queuePatientSync(pid);
+      if (pid) { queuePatientSync(pid); handledGranularly = true; }
     } else if (action === 'save_document') {
-      if (details.data) transmitHeavyFileViaBridge(details.data);
+      if (details.data) { transmitHeavyFileViaBridge(details.data); handledGranularly = true; }
     }
 
-    // 2. Micro-delta pour les autres entités (agenda, etc.)
-    if (action.startsWith('save_') || action.startsWith('delete_')) {
+    // 2. Micro-delta uniquement pour les entités non couvertes en granulaire (ex: rendez-vous d'agenda)
+    if (!handledGranularly && (action.startsWith('save_') || action.startsWith('delete_'))) {
       const entityType = action.replace('save_', '').replace('delete_', '');
       const data = details?.data || details?.patient || details?.certificate || { id: details?.id };
       await broadcastLocalDelta(action, entityType, data);
@@ -1940,15 +1927,20 @@ async function checkBridgeSignal(force = false) {
 
         const heavyDoc = await firebaseFetch(`heavy_transfers/${latestHeavySignal.fileId}`);
         if (heavyDoc && heavyDoc.dataUrl) {
-          // Sauvegarder dans la base locale permanente DocPocketFilesDB
-          await savePatientDocument({
-            id: heavyDoc.fileId,
-            patientId: heavyDoc.patientId,
-            name: heavyDoc.name,
-            type: heavyDoc.type,
-            date: heavyDoc.date,
-            dataUrl: heavyDoc.dataUrl
-          });
+          // Sauvegarder dans la base locale permanente DocPocketFilesDB (mode import silencieux anti-rebond)
+          setSyncImporting(true);
+          try {
+            await savePatientDocument({
+              id: heavyDoc.fileId,
+              patientId: heavyDoc.patientId,
+              name: heavyDoc.name,
+              type: heavyDoc.type,
+              date: heavyDoc.date,
+              dataUrl: heavyDoc.dataUrl
+            });
+          } finally {
+            setSyncImporting(false);
+          }
 
           // SUPPRIMER IMMÉDIATEMENT DU CLOUD FIREBASE (PONT ÉPHÉMÈRE)
           await firebaseFetch(`heavy_transfers/${latestHeavySignal.fileId}`, { method: 'DELETE' }).catch(() => {});
@@ -2059,14 +2051,19 @@ export async function handleRealtimeWakeSignal(signal) {
     if (signal.type === 'HEAVY_FILE_AVAILABLE' && signal.fileId) {
       const heavyDoc = await firebaseFetch(`heavy_transfers/${signal.fileId}`);
       if (heavyDoc && heavyDoc.dataUrl) {
-        await savePatientDocument({
-          id: heavyDoc.fileId,
-          patientId: heavyDoc.patientId,
-          name: heavyDoc.name,
-          type: heavyDoc.type,
-          date: heavyDoc.date,
-          dataUrl: heavyDoc.dataUrl
-        });
+        setSyncImporting(true);
+        try {
+          await savePatientDocument({
+            id: heavyDoc.fileId,
+            patientId: heavyDoc.patientId,
+            name: heavyDoc.name,
+            type: heavyDoc.type,
+            date: heavyDoc.date,
+            dataUrl: heavyDoc.dataUrl
+          });
+        } finally {
+          setSyncImporting(false);
+        }
         await firebaseFetch(`heavy_transfers/${signal.fileId}`, { method: 'DELETE' }).catch(() => {});
         notifyBridgeSubscribers({
           type: 'HEAVY_FILE_RECEIVED',
