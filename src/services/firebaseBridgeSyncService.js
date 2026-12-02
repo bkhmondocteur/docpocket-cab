@@ -233,6 +233,7 @@ export function disconnectFirebaseBridge() {
   stopBridgeListener();
   localStorage.removeItem(CONFIG_STORAGE_KEY);
   localStorage.removeItem(LAST_SYNC_KEY);
+  localStorage.removeItem(INITIAL_SYNC_DONE_KEY);
   notifyBridgeSubscribers({ type: 'DISCONNECTED' });
   return { success: true, message: 'Pont Firebase déconnecté. Prêt pour un nouveau compte.' };
 }
@@ -278,6 +279,7 @@ export async function autoProvisionCabinetCloud(email, doctorName = '') {
   }
 
   const cleanEmail = email.trim().toLowerCase();
+  localStorage.removeItem(INITIAL_SYNC_DONE_KEY);
   saveFirebaseBridgeConfig({
     googleUserEmail: cleanEmail,
     googleDoctorName: doctorName || 'Docteur',
@@ -1114,7 +1116,7 @@ export async function checkAndPullExistingBackup(onProgress = () => {}) {
 let eventSource = null;
 let pollTimer = null;
 let quotaCooldownUntil = 0;
-const ACTIVE_POLL_INTERVAL_MS = 30000;
+const INITIAL_SYNC_DONE_KEY = 'docpocket_bridge_initial_sync_done';
 const QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
 const bridgeSubscribers = new Set();
 let isHandlingSync = false;
@@ -1906,36 +1908,25 @@ async function checkBridgeSignal(force = false) {
   }
 }
 
-function onWindowWakeup() {
-  if (Date.now() >= quotaCooldownUntil) {
-    checkBridgeSignal(true);
+function hasCompletedInitialBridgeSync() {
+  try {
+    return (
+      localStorage.getItem(INITIAL_SYNC_DONE_KEY) === 'true' ||
+      localStorage.getItem('docpocket_has_synced_with_pc') === 'true'
+    );
+  } catch {
+    return false;
   }
 }
 
-function onVisibilityChange() {
-  if (typeof document !== 'undefined') {
-    if (document.hidden) {
-      if (pendingIdleSignal) {
-        executePendingSignalWhenIdle();
-      }
-      // Pause totale des requêtes Firestore en arrière-plan pour préserver le quota gratuit Spark
-      if (pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = null;
-      }
-    } else {
-      // Réveil immédiat : vérification instantanée à 0 seconde puis scrutation économe (30s)
-      if (Date.now() >= quotaCooldownUntil) {
-        checkBridgeSignal(true);
-      }
-      if (pollTimer) clearInterval(pollTimer);
-      pollTimer = setInterval(() => checkBridgeSignal(false), ACTIVE_POLL_INTERVAL_MS);
-    }
-  }
+function markInitialBridgeSyncDone() {
+  try {
+    localStorage.setItem(INITIAL_SYNC_DONE_KEY, 'true');
+  } catch (e) {}
 }
 
 /**
- * Force une vérification immédiate du pont Firebase (appelée par le témoin au clic)
+ * Force une vérification immédiate du pont Firebase (appelée par le témoin au clic ou lors de la 1ère installation)
  */
 export function triggerBridgeCheck() {
   quotaCooldownUntil = 0;
@@ -1943,30 +1934,27 @@ export function triggerBridgeCheck() {
 }
 
 /**
- * Démarre l'écouteur du pont Firebase
+ * Démarre le pont Firebase en mode ultra-économe :
+ * - Synchronisation unique lors de la première installation
+ * - Ensuite, uniquement à la suite d'une modification locale (0 polling périodique)
  */
 export function startBridgeListener() {
   stopBridgeListener();
   const cfg = getFirebaseBridgeConfig();
   if (!cfg.enabled) return;
 
-  // Initialisation de la micro-synchronisation delta automatique sur changements locaux
+  // 1. Abonnement événementiel : envoie vers Firebase uniquement après chaque modification locale
   initBridgeDeltaSync();
 
-  // 1. Première vérification immédiate si l'onglet est visible
-  if (typeof document === 'undefined' || !document.hidden) {
-    checkBridgeSignal(true);
-    // 2. Scrutation économe toutes les 30s (réduit la consommation Spark de ~96 %)
-    pollTimer = setInterval(() => checkBridgeSignal(false), ACTIVE_POLL_INTERVAL_MS);
-  }
-
-  // 3. Écouteurs de réveil instantané (déverrouillage téléphone, focus onglet, retour en ligne)
-  if (typeof window !== 'undefined') {
-    window.addEventListener('focus', onWindowWakeup);
-    window.addEventListener('online', onWindowWakeup);
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityChange);
-    }
+  // 2. Première installation uniquement : une seule vérification initiale, sans aucune boucle répétée
+  if (!hasCompletedInitialBridgeSync()) {
+    checkBridgeSignal(true)
+      .then(() => {
+        if (Date.now() >= quotaCooldownUntil) {
+          markInitialBridgeSyncDone();
+        }
+      })
+      .catch(() => {});
   }
 }
 
@@ -1978,13 +1966,6 @@ export function stopBridgeListener() {
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
-  }
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('focus', onWindowWakeup);
-    window.removeEventListener('online', onWindowWakeup);
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    }
   }
 }
 

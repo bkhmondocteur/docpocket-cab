@@ -195,15 +195,17 @@ export async function performAutoBackupNow(reason = 'modification_manuelle') {
     localStorage.setItem(AUTOBACKUP_LAST_INFO_KEY, JSON.stringify(info));
     notifySubscribers();
 
-    // 3. Découpage et envoi asynchrone sur le pont Firebase pour synchronisation (PC <-> Mobile)
-    // Protection absolue : Ne JAMAIS envoyer les données de démo depuis un mobile vers le pont !
+    // 3. Découpage et envoi asynchrone sur le pont Firebase UNIQUEMENT après une vraie modification (0 envoi au démarrage)
+    const isNonModificationRoutine = reason === 'sauvegarde_initiale_session' || reason === 'activation_option' || reason === 'mise_en_arriere_plan';
     const isMobile = /android|iphone|ipad|ipod/i.test(navigator.userAgent || '');
     const isDemo = isDemoDatabase(patients);
     const hasSyncedWithPc = localStorage.getItem('docpocket_has_synced_with_pc') === 'true';
 
     const hasUserModifications = reason.includes('patient') || reason.includes('consultation') || reason.includes('rdv') || reason.includes('immediate');
 
-    if (isMobile && !hasSyncedWithPc && isDemo && !hasUserModifications) {
+    if (isNonModificationRoutine) {
+      // Sauvegarde locale sur disque uniquement : aucune requête Firebase sans modification
+    } else if (isMobile && !hasSyncedWithPc && isDemo && !hasUserModifications) {
       console.log("ℹ️ Mobile en mode démonstration initiale : envoi pont suspendu pour préserver la base du PC.");
     } else {
       uploadBackupToBridge(backupPayload, reason).catch(e => {
