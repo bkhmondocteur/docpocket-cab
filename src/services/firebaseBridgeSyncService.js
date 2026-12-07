@@ -24,6 +24,10 @@ import {
   deleteInvoiceById,
   deleteCertificate,
   deleteAppointment,
+  mergePatients,
+  getSyncTombstones,
+  getAppliedTombstoneIds,
+  markTombstoneApplied,
   setSyncImporting,
   notifyDataChanged,
   onDataChange,
@@ -762,11 +766,12 @@ export async function smartDeduplicatingMerge(incomingData, onProgress = () => {
     prescriptions: inPrescs = [],
     invoices: inInvoices = [],
     bordereaux: inBords = [],
-    certificates: inCerts = []
+    certificates: inCerts = [],
+    syncTombstones: inTombstones = []
   } = incomingData.data;
 
   onProgress("Chargement de la base locale...");
-  const [localPatients, localConsults, localPrescs, localInvoices, localBords, localCerts] = await Promise.all([
+  let [localPatients, localConsults, localPrescs, localInvoices, localBords, localCerts] = await Promise.all([
     getAllPatients(),
     getAllConsultations(),
     getAllPrescriptions(),
@@ -778,6 +783,8 @@ export async function smartDeduplicatingMerge(incomingData, onProgress = () => {
   const mergeReport = {
     newPatients: 0,
     updatedPatients: 0,
+    mergedDuplicates: 0,
+    deletedPatients: 0,
     newConsultations: 0,
     updatedConsultations: 0,
     newPrescriptions: 0,
@@ -787,6 +794,22 @@ export async function smartDeduplicatingMerge(incomingData, onProgress = () => {
 
   setSyncImporting(true);
   try {
+  // 0. Rejouer d'abord les fusions de doublons et suppressions effectuées sur l'autre appareil
+  if (Array.isArray(inTombstones) && inTombstones.length > 0) {
+    const tombstoneStats = await applyIncomingTombstones(inTombstones, inPatients, localPatients);
+    mergeReport.mergedDuplicates += tombstoneStats.mergedCount;
+    mergeReport.deletedPatients += tombstoneStats.deletedCount;
+    if (tombstoneStats.mergedCount > 0 || tombstoneStats.deletedCount > 0) {
+      [localPatients, localConsults, localPrescs, localInvoices, localBords, localCerts] = await Promise.all([
+        getAllPatients(),
+        getAllConsultations(),
+        getAllPrescriptions(),
+        getAllInvoices(),
+        getAllBordereaux(),
+        getAllCertificates()
+      ]);
+    }
+  }
 
   // 1. Table de correspondance des patients : incomingPatientId -> localPatientId
   const patientIdMap = new Map();
@@ -1418,6 +1441,144 @@ export async function compressMedicalImage(dataUrl, maxWidth = 1600, quality = 0
 const pendingPatientSyncs = new Set();
 let patientSyncTimer = null;
 
+function normalizePatientIdentityKey(p) {
+  if (!p) return '';
+  const nom = String(p.nom || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toUpperCase();
+  const prenom = String(p.prenom || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toUpperCase();
+  const bd = String(p.birthdate || '').trim();
+  return `${nom}|${prenom}|${bd}`;
+}
+
+function findLocalPatientForRef(ref, localPatients, excludedIds = new Set()) {
+  if (!ref || !Array.isArray(localPatients)) return null;
+  const available = localPatients.filter(p => !excludedIds.has(String(p.id)));
+  const refNum = String(ref.numfch || '').trim();
+  const refNom = String(ref.nom || '').trim().toUpperCase();
+  const refCin = String(ref.cin || '').trim().toUpperCase();
+  const refKey = normalizePatientIdentityKey(ref);
+
+  if (refNum) {
+    const byNum = available.find(p => String(p.numfch || '').trim() === refNum && (!refNom || String(p.nom || '').trim().toUpperCase() === refNom));
+    if (byNum) return byNum;
+  }
+  if (ref.id != null) {
+    const byId = available.find(p => String(p.id) === String(ref.id) && (!refNom || String(p.nom || '').trim().toUpperCase() === refNom));
+    if (byId) return byId;
+  }
+  if (refCin) {
+    const byCin = available.find(p => String(p.cin || '').trim().toUpperCase() === refCin);
+    if (byCin) return byCin;
+  }
+  if (refKey && refKey !== '||') {
+    const byKey = available.find(p => normalizePatientIdentityKey(p) === refKey);
+    if (byKey) return byKey;
+  }
+  return null;
+}
+
+/**
+ * Rejoue proprement les fusions de doublons et suppressions reçues depuis un autre appareil.
+ * Garantit que les doublons fusionnés sur Android disparaissent aussi sur PC (et vice-versa)
+ * sans jamais perdre les consultations ni supprimer d'homonymes non fusionnés.
+ */
+export async function applyIncomingTombstones(tombstones = [], incomingPatients = null, localPatientsSnapshot = null) {
+  if (!Array.isArray(tombstones) || tombstones.length === 0) {
+    return { mergedCount: 0, deletedCount: 0 };
+  }
+
+  const appliedIds = getAppliedTombstoneIds();
+  const orderedOps = [...tombstones]
+    .filter(op => op && op.opId && !appliedIds.has(op.opId))
+    .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
+  if (orderedOps.length === 0) {
+    return { mergedCount: 0, deletedCount: 0 };
+  }
+
+  let localPatients = localPatientsSnapshot ? [...localPatientsSnapshot] : await getAllPatients();
+  let mergedCount = 0;
+  let deletedCount = 0;
+
+  setSyncImporting(true);
+  try {
+    for (const op of orderedOps) {
+      if (op.type === 'merge_patients' && op.target && Array.isArray(op.sources) && op.sources.length > 0) {
+        const localTarget = findLocalPatientForRef(op.target, localPatients);
+        if (localTarget) {
+          const excluded = new Set([String(localTarget.id)]);
+          const localSources = [];
+
+          for (const srcRef of op.sources) {
+            const foundSrc = findLocalPatientForRef(srcRef, localPatients, excluded);
+            if (foundSrc) {
+              excluded.add(String(foundSrc.id));
+              localSources.push(foundSrc);
+            }
+          }
+
+          // Cas fréquent après restauration séparée PC/Android : IDs autoIncrement différents,
+          // mais copies multiples identiques sur le PC alors que la fiche a été fusionnée sur Android
+          if (localSources.length === 0) {
+            const targetKey = normalizePatientIdentityKey(op.target);
+            const targetCin = String(op.target.cin || '').trim().toUpperCase();
+            const incomingCount = Array.isArray(incomingPatients)
+              ? incomingPatients.filter(ip =>
+                  (targetCin && String(ip.cin || '').trim().toUpperCase() === targetCin) ||
+                  (targetKey && targetKey !== '||' && normalizePatientIdentityKey(ip) === targetKey)
+                ).length
+              : 1;
+
+            if (incomingCount <= 1) {
+              const dupCopies = localPatients.filter(p =>
+                String(p.id) !== String(localTarget.id) &&
+                ((targetCin && String(p.cin || '').trim().toUpperCase() === targetCin) ||
+                 (targetKey && targetKey !== '||' && normalizePatientIdentityKey(p) === targetKey))
+              );
+              for (const dc of dupCopies) {
+                if (!excluded.has(String(dc.id))) {
+                  excluded.add(String(dc.id));
+                  localSources.push(dc);
+                }
+              }
+            }
+          }
+
+          if (localSources.length > 0) {
+            try {
+              await mergePatients(localTarget.id, localSources.map(s => s.id));
+              const removedSet = new Set(localSources.map(s => String(s.id)));
+              localPatients = localPatients.filter(p => !removedSet.has(String(p.id)));
+              mergedCount += localSources.length;
+            } catch (mergeErr) {
+              console.warn('[Sync Merge] Impossible de fusionner localement:', mergeErr.message);
+            }
+          }
+        }
+        markTombstoneApplied(op.opId);
+      } else if (op.type === 'delete_patient' && op.patient) {
+        const targetToDelete = findLocalPatientForRef(op.patient, localPatients);
+        if (targetToDelete) {
+          const localUpdatedAt = new Date(targetToDelete.updatedAt || 0).getTime() || 0;
+          if (!op.timestamp || op.timestamp >= localUpdatedAt) {
+            try {
+              await deletePatientById(targetToDelete.id);
+              localPatients = localPatients.filter(p => String(p.id) !== String(targetToDelete.id));
+              deletedCount++;
+            } catch (delErr) {
+              console.warn('[Sync Delete] Impossible de supprimer localement:', delErr.message);
+            }
+          }
+        }
+        markTombstoneApplied(op.opId);
+      }
+    }
+  } finally {
+    setSyncImporting(false);
+  }
+
+  return { mergedCount, deletedCount };
+}
+
 export function queuePatientSync(patientId) {
   if (!patientId) return;
   pendingPatientSyncs.add(String(patientId));
@@ -1527,6 +1688,43 @@ export async function deletePatientFromBridge(patientId) {
     patientId: String(patientId),
     timestamp
   });
+}
+
+// File d'attente debouncée pour regrouper les fusions de doublons en lot (1 seul signal Firebase)
+let mergeSyncTimer = null;
+
+export function queueMergeSync() {
+  if (mergeSyncTimer) clearTimeout(mergeSyncTimer);
+  mergeSyncTimer = setTimeout(async () => {
+    try {
+      const cfg = getFirebaseBridgeConfig();
+      if (!cfg.enabled) return;
+      const ops = getSyncTombstones().slice(0, 120);
+      if (ops.length === 0) return;
+
+      const deviceId = getOrCreateDeviceId();
+      const deviceName = getDeviceDisplayName();
+      const timestamp = Date.now();
+
+      await firebaseFetch('merges/latest', {
+        method: 'PUT',
+        body: {
+          sourceDeviceId: deviceId,
+          sourceDeviceName: deviceName,
+          timestamp,
+          ops
+        }
+      });
+
+      publishRealtimeWakeSignal({
+        type: 'PATIENTS_MERGED',
+        action: 'merge_patients',
+        timestamp
+      });
+    } catch (err) {
+      console.warn('Erreur envoi journal de fusion:', err.message);
+    }
+  }, 600);
 }
 
 /**
@@ -1851,6 +2049,10 @@ export function initBridgeDeltaSync() {
       if (pid) { queuePatientSync(pid); handledGranularly = true; }
     } else if (action === 'save_document') {
       if (details.data) { transmitHeavyFileViaBridge(details.data); handledGranularly = true; }
+    } else if (action === 'merge_patients') {
+      if (details.targetId) queuePatientSync(details.targetId);
+      queueMergeSync();
+      handledGranularly = true;
     }
 
     // 2. Micro-delta uniquement pour les entités non couvertes en granulaire (ex: rendez-vous d'agenda)
@@ -1877,12 +2079,25 @@ async function checkBridgeSignal(force = false) {
   const myDeviceId = getOrCreateDeviceId();
 
   try {
-    const [latestPatientUpdate, latestHeavySignal, latestDelta, latestSignal] = await Promise.all([
+    const [latestPatientUpdate, latestHeavySignal, latestDelta, latestSignal, latestMerges] = await Promise.all([
       firebaseFetch('patient_updates/latest').catch(() => null),
       firebaseFetch('heavy_transfers/latest').catch(() => null),
       firebaseFetch('delta/latest').catch(() => null),
-      firebaseFetch('signals/latest').catch(() => null)
+      firebaseFetch('signals/latest').catch(() => null),
+      firebaseFetch('merges/latest').catch(() => null)
     ]);
+
+    // 0. Fusions de doublons & suppressions en attente
+    if (latestMerges && Array.isArray(latestMerges.ops) && latestMerges.sourceDeviceId !== myDeviceId) {
+      const mergeStats = await applyIncomingTombstones(latestMerges.ops);
+      if (mergeStats.mergedCount > 0 || mergeStats.deletedCount > 0) {
+        notifyBridgeSubscribers({
+          type: 'SYNC_COMPLETE',
+          isGranular: true,
+          message: `✓ ${mergeStats.mergedCount} doublon(s) fusionné(s) automatiquement depuis ${latestMerges.sourceDeviceName || 'l\'autre appareil'}.`
+        });
+      }
+    }
 
     // 1. Synchronisation granulaire d'une unique fiche patient
     if (latestPatientUpdate && latestPatientUpdate.updatedAt && latestPatientUpdate.sourceDeviceId !== myDeviceId) {
@@ -2044,6 +2259,27 @@ export async function handleRealtimeWakeSignal(signal) {
         await deletePatientById(signal.patientId);
       } finally {
         setSyncImporting(false);
+      }
+      notifyBridgeSubscribers({
+        type: 'SYNC_COMPLETE',
+        isGranular: true,
+        patientId: signal.patientId,
+        message: '✓ Dossier patient supprimé suite à la synchronisation.'
+      });
+      return;
+    }
+
+    if (signal.type === 'PATIENTS_MERGED') {
+      const latestMerges = await firebaseFetch('merges/latest');
+      if (latestMerges && Array.isArray(latestMerges.ops)) {
+        const mergeStats = await applyIncomingTombstones(latestMerges.ops);
+        if (mergeStats.mergedCount > 0 || mergeStats.deletedCount > 0) {
+          notifyBridgeSubscribers({
+            type: 'SYNC_COMPLETE',
+            isGranular: true,
+            message: `✓ ${mergeStats.mergedCount} doublon(s) fusionné(s) depuis ${signal.sourceDeviceName || 'l\'autre appareil'} !`
+          });
+        }
       }
       return;
     }

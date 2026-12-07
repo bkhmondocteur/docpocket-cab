@@ -316,6 +316,68 @@ export function setSyncImporting(active) {
   isSyncImporting = Boolean(active);
 }
 
+function getTombstoneStorageKey(suffix) {
+  const pid = getActivePractitionerId();
+  return pid && pid !== 'default' ? `${suffix}_${pid}` : suffix;
+}
+
+function buildCompactPatientRef(p) {
+  if (!p) return null;
+  return {
+    id: Number(p.id) || String(p.id),
+    numfch: String(p.numfch || '').trim(),
+    nom: String(p.nom || '').trim(),
+    prenom: String(p.prenom || '').trim(),
+    birthdate: String(p.birthdate || '').trim(),
+    cin: String(p.cin || '').trim()
+  };
+}
+
+export function getSyncTombstones() {
+  try {
+    const raw = localStorage.getItem(getTombstoneStorageKey('docpocket_sync_tombstones_v1'));
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordSyncTombstone(op) {
+  if (!op || !op.opId) return op;
+  try {
+    const key = getTombstoneStorageKey('docpocket_sync_tombstones_v1');
+    const list = getSyncTombstones().filter(item => item && item.opId !== op.opId);
+    list.unshift(op);
+    if (list.length > 500) list.length = 500;
+    localStorage.setItem(key, JSON.stringify(list));
+  } catch {}
+  return op;
+}
+
+export function getAppliedTombstoneIds() {
+  try {
+    const raw = localStorage.getItem(getTombstoneStorageKey('docpocket_applied_tombstones_v1'));
+    const arr = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function markTombstoneApplied(opId) {
+  if (!opId) return;
+  try {
+    const key = getTombstoneStorageKey('docpocket_applied_tombstones_v1');
+    const arr = Array.from(getAppliedTombstoneIds());
+    if (!arr.includes(opId)) {
+      arr.unshift(opId);
+      if (arr.length > 1000) arr.length = 1000;
+      localStorage.setItem(key, JSON.stringify(arr));
+    }
+  } catch {}
+}
+
 export function onDataChange(listener) {
   dataChangeListeners.add(listener);
   return () => dataChangeListeners.delete(listener);
@@ -909,13 +971,36 @@ export async function savePatient(patient) {
 
 export async function deletePatientById(id) {
   const db = await openDB();
+  let deletedRef = { id: Number(id) };
+  let deleteOp = null;
+
+  try {
+    const existing = await new Promise((res) => {
+      const rTx = db.transaction(STORE_PATIENTS, 'readonly');
+      const gReq = rTx.objectStore(STORE_PATIENTS).get(Number(id));
+      gReq.onsuccess = () => res(gReq.result || null);
+      gReq.onerror = () => res(null);
+    });
+    if (existing) {
+      deletedRef = buildCompactPatientRef(existing);
+    }
+  } catch {}
+
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_PATIENTS, 'readwrite');
     const store = tx.objectStore(STORE_PATIENTS);
     const request = store.delete(Number(id));
 
     request.onsuccess = () => {
-      notifyDataChanged('delete_patient', { id, data: { id: Number(id) } });
+      if (!isSyncImporting) {
+        deleteOp = recordSyncTombstone({
+          opId: `del_${Date.now()}_${id}_${Math.random().toString(36).slice(2, 6)}`,
+          type: 'delete_patient',
+          timestamp: Date.now(),
+          patient: deletedRef
+        });
+      }
+      notifyDataChanged('delete_patient', { id, data: deletedRef, deleteOp });
       resolve(true);
     };
     request.onerror = () => reject(request.error);
@@ -1172,6 +1257,7 @@ export async function mergePatients(targetPatientId, sourcePatientIds = []) {
   await new Promise(res => { txAgenda.oncomplete = res; });
 
   // 7. Supprimer les dossiers secondaires et sauvegarder la fiche cible
+  updatedTarget.updatedAt = new Date().toISOString();
   const txPatients = db.transaction(STORE_PATIENTS, 'readwrite');
   const storePatients = txPatients.objectStore(STORE_PATIENTS);
   for (const src of sourcePatients) {
@@ -1180,9 +1266,23 @@ export async function mergePatients(targetPatientId, sourcePatientIds = []) {
   storePatients.put(updatedTarget);
   await new Promise(res => { txPatients.oncomplete = res; });
 
+  let mergeOp = null;
+  if (!isSyncImporting) {
+    mergeOp = recordSyncTombstone({
+      opId: `merge_${Date.now()}_${targetPatientId}_${Math.random().toString(36).slice(2, 6)}`,
+      type: 'merge_patients',
+      timestamp: Date.now(),
+      target: buildCompactPatientRef(updatedTarget),
+      sources: sourcePatients.map(buildCompactPatientRef)
+    });
+  }
+
   notifyDataChanged('merge_patients', {
     targetId: targetPatientId,
-    sourceIds: sourcePatientIds
+    sourceIds: sourcePatientIds,
+    targetPatient: updatedTarget,
+    sourcePatients,
+    mergeOp
   });
 
   return {

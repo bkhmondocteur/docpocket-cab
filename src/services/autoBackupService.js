@@ -11,6 +11,7 @@ import {
   getAllBordereaux,
   getAllCertificates,
   getAppointments,
+  getSyncTombstones,
   onDataChange,
   isDemoDatabase
 } from './patientStorage';
@@ -160,7 +161,8 @@ export async function performAutoBackupNow(reason = 'modification_manuelle') {
         invoices,
         bordereaux,
         certificates,
-        appointments
+        appointments,
+        syncTombstones: getSyncTombstones()
       }
     };
 
@@ -201,7 +203,7 @@ export async function performAutoBackupNow(reason = 'modification_manuelle') {
     const isDemo = isDemoDatabase(patients);
     const hasSyncedWithPc = localStorage.getItem('docpocket_has_synced_with_pc') === 'true';
 
-    const hasUserModifications = reason.includes('patient') || reason.includes('consultation') || reason.includes('rdv') || reason.includes('immediate');
+    const hasUserModifications = reason.includes('patient') || reason.includes('merge') || reason.includes('delete') || reason.includes('consultation') || reason.includes('rdv') || reason.includes('immediate');
 
     if (isNonModificationRoutine) {
       // Sauvegarde locale sur disque uniquement : aucune requête Firebase sans modification
