@@ -1,0 +1,41 @@
+# Dossiers de build, caches, dépendances et outillage
+node_modules/
+.vite/
+dist/
+dist-ssr/
+dist-electron/
+build/
+.dart_tool/
+.gradle/
+.git/
+
+# Binaires, installateurs et ressources statiques volumineuses
+downloads/
+public/downloads/
+assets/
+public/assets/
+scripts/
+*.exe
+*.apk
+*.zip
+*.ico
+*.png
+*.jpg
+*.jpeg
+*.pdf
+
+# Exports, bases de données, tableurs, caches et journaux
+bridge_store.json
+patient_id.sql
+Base_Avicenna_Medicaments.xlsx
+public/keygen.html
+package-lock.json
+*.log
+*.bak
+*.sql
+*.csv
+*.xlsx
+*.xls
+
+# Volumineuses tables JSON statiques (médicaments / archives)
+src/data/*.json
