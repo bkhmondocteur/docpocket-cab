@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   getAllPatients, 
   getAllPrescriptions, 
@@ -17,6 +17,11 @@ import {
 import { generatePrescriptionReport } from '../services/prescriptionReportGenerator';
 import { getPrescriptionSettings } from '../services/prescriptionSettingsService';
 import { APCI_LIST } from '../constants/medicalConstants';
+import {
+  buildPrescriptionSignature,
+  persistPrescriptionOnce,
+  getPrescriptionMetadataBadge
+} from '../services/prescriptionPersistenceHelper';
 import TemplateLayoutEditorModal from './TemplateLayoutEditorModal';
 
 function PrescriptionView({
@@ -45,6 +50,22 @@ function PrescriptionView({
   const [notes, setNotes] = useState('');
   const [items, setItems] = useState([]);
   const [saving, setSaving] = useState(false);
+  const [savedPrescriptionId, setSavedPrescriptionId] = useState(null);
+  const [lastSavedSignature, setLastSavedSignature] = useState('');
+  const [savedBannerMsg, setSavedBannerMsg] = useState('');
+
+  const savedIdRef = useRef(null);
+  const lastSignatureRef = useRef('');
+  const inFlightSaveRef = useRef(null);
+
+  const resetSavedLock = () => {
+    savedIdRef.current = null;
+    lastSignatureRef.current = '';
+    inFlightSaveRef.current = null;
+    setSavedPrescriptionId(null);
+    setLastSavedSignature('');
+    setSavedBannerMsg('');
+  };
 
   // Format d'impression sélectionné : 'normale' | 'cnam_mo' | 'cnam_apci'
   const [printFormat, setPrintFormat] = useState(() => getPrescriptionSettings().defaultFormat || 'normale');
@@ -129,6 +150,7 @@ function PrescriptionView({
 
   // Chargement unique de l'historique d'ordonnances par patient
   useEffect(() => {
+    resetSavedLock();
     if (selectedPatientId) {
       loadPatientHistory(selectedPatientId);
     }
@@ -290,7 +312,9 @@ function PrescriptionView({
   // Renouveler une ordonnance passée
   const handleRenewPrescription = (pastPresc) => {
     if (!pastPresc || !pastPresc.items) return;
-    setPrintFormat(pastPresc.printFormat || pastPresc.type || 'normale');
+    resetSavedLock();
+    const badge = getPrescriptionMetadataBadge(pastPresc);
+    setPrintFormat(badge.coverage || 'normale');
     if (pastPresc.numCarnet) setNumCarnet(pastPresc.numCarnet);
     if (pastPresc.selectedApci) setSelectedApci(pastPresc.selectedApci);
     setIndication(pastPresc.indication || '');
@@ -310,7 +334,71 @@ function PrescriptionView({
     return found ? found.label : (selectedApci ? `APCI Code ${selectedApci}` : '');
   };
 
-  // Enregistrer l'ordonnance
+  const buildMedicationPrescriptionObject = () => {
+    const apciFullLabel = getSelectedApciLabel();
+    return {
+      ...(savedIdRef.current !== null && savedIdRef.current !== undefined ? { id: savedIdRef.current } : {}),
+      patientId: selectedPatient ? selectedPatient.id : null,
+      patientName: selectedPatient ? `${selectedPatient.nom} ${selectedPatient.prenom}` : '',
+      consultationId: initialConsultation?.id || null,
+      date: date,
+      type: printFormat,
+      documentCategory: 'medicaments',
+      priseEnCharge: printFormat,
+      printFormat: printFormat,
+      numCarnet: printFormat !== 'normale' ? (numCarnet || selectedPatient?.cnamid || '') : '',
+      selectedApci: printFormat === 'cnam_apci' ? selectedApci : '',
+      apciLabel: printFormat === 'cnam_apci' ? apciFullLabel : '',
+      indication: indication,
+      notes: notes,
+      items: items
+    };
+  };
+
+  const ensureMedicationSavedOnce = async () => {
+    const prescObj = buildMedicationPrescriptionObject();
+    const res = await persistPrescriptionOnce({
+      prescObj,
+      savedIdRef,
+      lastSignatureRef,
+      inFlightPromiseRef: inFlightSaveRef,
+      saveFn: savePrescription
+    });
+    setSavedPrescriptionId(res.id);
+    setLastSavedSignature(lastSignatureRef.current);
+
+    if (res.created) {
+      setSavedBannerMsg("✓ Ordonnance enregistrée (1 seule entrée) — toute réimpression est sans doublon.");
+      await loadPatientHistory(selectedPatient.id);
+    } else if (res.updated) {
+      setSavedBannerMsg("✓ Ordonnance mise à jour (même enregistrement conservé).");
+      await loadPatientHistory(selectedPatient.id);
+    } else {
+      setSavedBannerMsg("✓ Déjà enregistrée — aucun doublon créé lors de l'impression.");
+    }
+    return res;
+  };
+
+  const handleSaveOnly = async () => {
+    if (!selectedPatient) {
+      alert("Veuillez sélectionner un patient.");
+      return;
+    }
+    if (items.length === 0) {
+      alert("L'ordonnance ne contient aucun médicament.");
+      return;
+    }
+    try {
+      setSaving(true);
+      await ensureMedicationSavedOnce();
+    } catch (err) {
+      alert("Erreur lors de l'enregistrement : " + err.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Enregistrer (1 seule fois) & Imprimer l'ordonnance
   const handleSave = async () => {
     if (!selectedPatient) {
       alert("Veuillez sélectionner un patient.");
@@ -323,33 +411,12 @@ function PrescriptionView({
 
     try {
       setSaving(true);
-      const apciFullLabel = getSelectedApciLabel();
-
-      const prescData = {
-        patientId: selectedPatient.id,
-        patientName: `${selectedPatient.nom} ${selectedPatient.prenom}`,
-        consultationId: initialConsultation?.id || null,
-        date: date,
-        type: printFormat,
-        printFormat: printFormat,
-        numCarnet: numCarnet || selectedPatient.cnamid || '',
-        selectedApci: selectedApci,
-        apciLabel: apciFullLabel,
-        indication: indication,
-        notes: notes,
-        items: items
-      };
-
-      const prescId = await savePrescription(prescData);
-      prescData.id = prescId;
-
-      await loadPatientHistory(selectedPatient.id);
-      alert("✓ Ordonnance médicale enregistrée avec succès !");
+      const res = await ensureMedicationSavedOnce();
 
       // Impression automatique avec le modèle choisi, N° Carnet et APCI
-      generatePrescriptionReport(selectedPatient, prescData, printFormat);
+      generatePrescriptionReport(selectedPatient, res.prescription, printFormat);
 
-      if (initialConsultation && onFinished) {
+      if (res.created && initialConsultation && onFinished) {
         if (window.confirm("✓ Ordonnance enregistrée avec succès ! Souhaitez-vous retourner à la consultation en cours ?")) {
           onFinished();
         }
@@ -1240,25 +1307,101 @@ function PrescriptionView({
                 )}
               </div>
 
+              {/* Statut d'enregistrement idempotent (0 doublon) */}
+              {(savedPrescriptionId !== null || savedBannerMsg) && (
+                <div style={{
+                  marginTop: '14px',
+                  padding: '8px 12px',
+                  borderRadius: '8px',
+                  background: lastSavedSignature === buildPrescriptionSignature(buildMedicationPrescriptionObject())
+                    ? 'rgba(34, 197, 94, 0.16)'
+                    : 'rgba(245, 158, 11, 0.16)',
+                  border: lastSavedSignature === buildPrescriptionSignature(buildMedicationPrescriptionObject())
+                    ? '1px solid #22c55e'
+                    : '1px solid #f59e0b',
+                  color: lastSavedSignature === buildPrescriptionSignature(buildMedicationPrescriptionObject())
+                    ? '#4ade80'
+                    : '#fbbf24',
+                  fontSize: '0.82rem',
+                  fontWeight: 600,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
+                  flexWrap: 'wrap'
+                }}>
+                  <span>
+                    {lastSavedSignature === buildPrescriptionSignature(buildMedicationPrescriptionObject())
+                      ? (savedBannerMsg || '✓ Ordonnance enregistrée — impressions illimitées sans doublon')
+                      : '✏️ Ordonnance modifiée — cliquez Enregistrer ou Imprimer pour mettre à jour cette même fiche'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetSavedLock();
+                      setItems([]);
+                      setNotes('');
+                    }}
+                    style={{
+                      padding: '4px 10px',
+                      borderRadius: '6px',
+                      background: 'rgba(255, 255, 255, 0.08)',
+                      border: '1px solid rgba(255, 255, 255, 0.2)',
+                      color: '#e2e8f0',
+                      fontSize: '0.76rem',
+                      fontWeight: 600,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    🆕 Nouvelle ordonnance
+                  </button>
+                </div>
+              )}
+
               {/* Boutons d'Action Ordonnance */}
-              <div style={{ display: 'flex', justifyContent: isMobile ? 'stretch' : 'flex-end', flexWrap: 'wrap', gap: '10px', marginTop: '18px' }}>
+              <div style={{ display: 'flex', justifyContent: isMobile ? 'stretch' : 'flex-end', flexWrap: 'wrap', gap: '10px', marginTop: '14px' }}>
                 <button
                   type="button"
-                  onClick={() => {
-                    const apciFullLabel = getSelectedApciLabel();
-                    generatePrescriptionReport(selectedPatient, {
-                      date,
-                      type: printFormat,
-                      printFormat,
-                      numCarnet: numCarnet || selectedPatient.cnamid || '',
-                      selectedApci,
-                      apciLabel: apciFullLabel,
-                      indication,
-                      notes,
-                      items
-                    }, printFormat);
+                  onClick={handleSaveOnly}
+                  disabled={saving || items.length === 0 || (savedPrescriptionId !== null && lastSavedSignature === buildPrescriptionSignature(buildMedicationPrescriptionObject()))}
+                  style={{
+                    flex: isMobile ? '1 1 100%' : 'none',
+                    padding: '10px 18px',
+                    borderRadius: '8px',
+                    background: (savedPrescriptionId !== null && lastSavedSignature === buildPrescriptionSignature(buildMedicationPrescriptionObject()))
+                      ? 'rgba(34, 197, 94, 0.15)'
+                      : 'rgba(16, 185, 129, 0.18)',
+                    border: '1px solid rgba(52, 211, 153, 0.45)',
+                    color: '#34d399',
+                    fontWeight: 600,
+                    fontSize: '0.88rem',
+                    cursor: (saving || items.length === 0) ? 'not-allowed' : 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '6px'
                   }}
-                  disabled={items.length === 0}
+                >
+                  {(savedPrescriptionId !== null && lastSavedSignature === buildPrescriptionSignature(buildMedicationPrescriptionObject()))
+                    ? '✓ Enregistrée'
+                    : (savedPrescriptionId !== null ? '💾 Mettre à jour' : '💾 Enregistrer')}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (items.length === 0 || !selectedPatient) return;
+                    try {
+                      setSaving(true);
+                      const res = await ensureMedicationSavedOnce();
+                      generatePrescriptionReport(selectedPatient, res.prescription, printFormat);
+                    } catch (err) {
+                      alert("Erreur lors de l'aperçu : " + err.message);
+                    } finally {
+                      setSaving(false);
+                    }
+                  }}
+                  disabled={saving || items.length === 0}
                   style={{
                     flex: isMobile ? '1 1 100%' : 'none',
                     padding: '10px 20px',
@@ -1268,7 +1411,7 @@ function PrescriptionView({
                     color: '#38bdf8',
                     fontWeight: 600,
                     fontSize: '0.9rem',
-                    cursor: items.length === 0 ? 'not-allowed' : 'pointer',
+                    cursor: (saving || items.length === 0) ? 'not-allowed' : 'pointer',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
@@ -1299,7 +1442,11 @@ function PrescriptionView({
                     boxShadow: '0 4px 12px rgba(2, 132, 199, 0.4)'
                   }}
                 >
-                  {saving ? 'Enregistrement...' : "💾 Valider & Imprimer l'Ordonnance"}
+                  {saving
+                    ? 'Enregistrement...'
+                    : savedPrescriptionId !== null
+                      ? "🖨️ Imprimer l'Ordonnance"
+                      : "💾 Valider & Imprimer l'Ordonnance"}
                 </button>
               </div>
             </div>
@@ -1325,26 +1472,29 @@ function PrescriptionView({
                   Aucune ordonnance antérieure enregistrée pour ce patient.
                 </div>
               ) : (
-                patientPrescriptions.map((p) => (
+                patientPrescriptions.map((p) => {
+                  const badge = getPrescriptionMetadataBadge(p);
+                  return (
                   <div
                     key={p.id}
                     style={{
                       background: '#1e293b',
                       borderRadius: '8px',
                       padding: '12px 14px',
-                      borderLeft: `4px solid ${p.type === 'cnam_apci' ? '#d97706' : p.type === 'cnam_ordinaire' ? '#059669' : '#0284c7'}`
+                      borderLeft: `4px solid ${badge.accentColor}`
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', gap: '6px', flexWrap: 'wrap' }}>
                       <strong style={{ color: '#fff', fontSize: '0.85rem' }}>📅 {p.date}</strong>
                       <span style={{
                         fontSize: '0.7rem',
                         padding: '1px 6px',
                         borderRadius: '4px',
-                        background: p.type === 'cnam_apci' ? 'rgba(217, 119, 6, 0.2)' : p.type === 'cnam_ordinaire' ? 'rgba(5, 150, 105, 0.2)' : 'rgba(2, 132, 199, 0.2)',
-                        color: p.type === 'cnam_apci' ? '#fbbf24' : p.type === 'cnam_ordinaire' ? '#34d399' : '#38bdf8'
+                        background: badge.bgColor,
+                        color: badge.textColor,
+                        fontWeight: 600
                       }}>
-                        {p.type === 'cnam_apci' ? 'CNAM APCI' : p.type === 'cnam_ordinaire' ? 'CNAM Ordinaire' : 'Normale'}
+                        {badge.combinedLabel}
                       </span>
                     </div>
 
@@ -1384,7 +1534,7 @@ function PrescriptionView({
 
                       <button
                         type="button"
-                        onClick={() => generatePrescriptionReport(selectedPatient, p, p.printFormat || p.type)}
+                        onClick={() => generatePrescriptionReport(selectedPatient, p, p.priseEnCharge || p.printFormat || p.type)}
                         style={{
                           padding: '5px 8px',
                           background: 'rgba(16, 185, 129, 0.15)',
@@ -1423,7 +1573,8 @@ function PrescriptionView({
                       </button>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

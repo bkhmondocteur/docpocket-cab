@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { 
   getAllPatients, 
   getConsultationsByPatient, 
+  getPrescriptionsByPatient,
+  deletePrescriptionById,
   saveConsultation, 
   updateWaitingStatus,
   checkConsultationHasInvoice,
@@ -10,7 +12,9 @@ import {
   searchPatientsRanked
 } from '../services/patientStorage';
 import { generateConsultationReport } from '../services/reportGenerator';
+import { generatePrescriptionReport } from '../services/prescriptionReportGenerator';
 import { generateMedicalRestCertificate } from '../services/certificateReportGenerator';
+import { getPrescriptionMetadataBadge } from '../services/prescriptionPersistenceHelper';
 import { 
   getSavedMotifs, 
   getSavedDiagnostics, 
@@ -39,6 +43,7 @@ function ConsultationView({
   const [selectedPatientId, setSelectedPatientId] = useState(initialPatient ? String(initialPatient.id) : '');
   const [selectedPatient, setSelectedPatient] = useState(initialPatient || null);
   const [consultationsHistory, setConsultationsHistory] = useState([]);
+  const [patientPrescriptions, setPatientPrescriptions] = useState([]);
   const [searchPatient, setSearchPatient] = useState('');
   const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.innerWidth < 768);
 
@@ -49,21 +54,51 @@ function ConsultationView({
   const [showExamModal, setShowExamModal] = useState(false);
   const [showTemplateEditorModal, setShowTemplateEditorModal] = useState(false);
   const [examModalType, setExamModalType] = useState('biologie');
+  const [editingExamPrescription, setEditingExamPrescription] = useState(null);
 
-  const handleOpenBioPrescription = () => {
+  const ensureConsultationIdBeforeChildAction = async () => {
+    if (formData.id) return formData;
+    const hasClinicalInput = Boolean(
+      formData.motif ||
+      formData.diagnostic ||
+      formData.examenClinique ||
+      formData.taMax ||
+      formData.poids ||
+      formData.temperature
+    );
+    if (!hasClinicalInput) return formData;
+    try {
+      const consultId = await saveConsultation(formData);
+      const finalId = consultId || formData.id || null;
+      if (finalId) {
+        const updated = { ...formData, id: finalId };
+        setFormData(updated);
+        return updated;
+      }
+    } catch (e) {
+      console.warn('Sauvegarde préalable consultation avant examen:', e);
+    }
+    return formData;
+  };
+
+  const handleOpenBioPrescription = async () => {
     if (!selectedPatient) {
       alert("Veuillez sélectionner un patient avant de prescrire un bilan biologique.");
       return;
     }
+    await ensureConsultationIdBeforeChildAction();
+    setEditingExamPrescription(null);
     setExamModalType('biologie');
     setShowExamModal(true);
   };
 
-  const handleOpenRadioPrescription = () => {
+  const handleOpenRadioPrescription = async () => {
     if (!selectedPatient) {
       alert("Veuillez sélectionner un patient avant de prescrire des examens radiologiques.");
       return;
     }
+    await ensureConsultationIdBeforeChildAction();
+    setEditingExamPrescription(null);
     setExamModalType('imagerie');
     setShowExamModal(true);
   };
@@ -166,19 +201,33 @@ function ConsultationView({
     loadPatientsAndHistory();
   }, [selectedPatientId]);
 
-  // Maintenir l'historique à jour en arrière-plan si une consultation est supprimée/synchronisée depuis un autre onglet
+  const refreshConsultationsAndPrescriptions = async (patId) => {
+    if (!patId) return;
+    try {
+      const [consultList, prescList] = await Promise.all([
+        getConsultationsByPatient(patId),
+        getPrescriptionsByPatient(patId)
+      ]);
+      setConsultationsHistory(consultList);
+      setPatientPrescriptions(prescList);
+    } catch (err) {
+      console.error('Erreur rafraîchissement historique:', err);
+    }
+  };
+
+  // Maintenir l'historique à jour en arrière-plan si une consultation ou prescription change
   useEffect(() => {
     if (!selectedPatientId) return;
     return onDataChange((evt) => {
       if (
         evt.action === 'delete_consultation' ||
+        evt.action === 'save_prescription' ||
+        evt.action === 'delete_prescription' ||
         evt.action === 'bridge_sync_complete' ||
         evt.action === 'restore_complete' ||
         evt.action === 'patient_bundle_merged'
       ) {
-        getConsultationsByPatient(selectedPatientId)
-          .then(list => setConsultationsHistory(list))
-          .catch(() => {});
+        refreshConsultationsAndPrescriptions(selectedPatientId);
       }
     });
   }, [selectedPatientId]);
@@ -211,11 +260,16 @@ function ConsultationView({
           });
         }
 
-        const patientConsults = await getConsultationsByPatient(selectedPatientId);
+        const [patientConsults, patientPrescList] = await Promise.all([
+          getConsultationsByPatient(selectedPatientId),
+          getPrescriptionsByPatient(selectedPatientId)
+        ]);
         setConsultationsHistory(patientConsults);
+        setPatientPrescriptions(patientPrescList);
       } else {
         setSelectedPatient(null);
         setConsultationsHistory([]);
+        setPatientPrescriptions([]);
       }
     } catch (err) {
       console.error('Erreur chargement données consultation:', err);
@@ -1390,6 +1444,113 @@ function ConsultationView({
                     </button>
                   </div>
 
+                  {/* Prescriptions / Examens enregistrés pour cette consultation ou ce patient aujourd'hui */}
+                  {(() => {
+                    const activePrescs = patientPrescriptions.filter((p) => {
+                      if (formData.id && p.consultationId && String(p.consultationId) === String(formData.id)) {
+                        return true;
+                      }
+                      return formData.date && p.date === formData.date;
+                    });
+                    if (activePrescs.length === 0) return null;
+                    return (
+                      <div style={{
+                        borderTop: '1px solid rgba(255, 255, 255, 0.08)',
+                        paddingTop: '10px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '6px'
+                      }}>
+                        <div style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: 700 }}>
+                          📋 Ordonnances &amp; Examens enregistrés ({activePrescs.length}) — réimpression sans doublon :
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                          {activePrescs.map((p) => {
+                            const badge = getPrescriptionMetadataBadge(p);
+                            return (
+                              <div
+                                key={p.id}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '8px',
+                                  padding: '5px 10px',
+                                  borderRadius: '8px',
+                                  background: '#1e293b',
+                                  border: `1px solid ${badge.accentColor}`,
+                                  fontSize: '0.78rem'
+                                }}
+                              >
+                                <span style={{ fontWeight: 700, color: badge.textColor }}>{badge.combinedLabel}</span>
+                                <span style={{ color: '#cbd5e1' }}>({(p.items || []).length} élém.)</span>
+                                <button
+                                  type="button"
+                                  onClick={() => generatePrescriptionReport(selectedPatient, p, p.priseEnCharge || p.printFormat || p.type)}
+                                  style={{
+                                    padding: '2px 7px',
+                                    borderRadius: '5px',
+                                    border: 'none',
+                                    background: '#0284c7',
+                                    color: '#fff',
+                                    fontSize: '0.72rem',
+                                    fontWeight: 700,
+                                    cursor: 'pointer'
+                                  }}
+                                  title="Imprimer ou voir l'aperçu sans créer de doublon"
+                                >
+                                  🖨️ Imprimer
+                                </button>
+                                {badge.isExam && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingExamPrescription(p);
+                                      setExamModalType(badge.isImg ? 'imagerie' : 'biologie');
+                                      setShowExamModal(true);
+                                    }}
+                                    style={{
+                                      padding: '2px 6px',
+                                      borderRadius: '5px',
+                                      border: '1px solid rgba(255,255,255,0.18)',
+                                      background: 'transparent',
+                                      color: '#cbd5e1',
+                                      fontSize: '0.72rem',
+                                      cursor: 'pointer'
+                                    }}
+                                    title="Modifier cette demande d'examens"
+                                  >
+                                    ✏️
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    if (window.confirm("Supprimer cette fiche d'ordonnance/examen ?")) {
+                                      await deletePrescriptionById(p.id);
+                                      refreshConsultationsAndPrescriptions(selectedPatient.id);
+                                    }
+                                  }}
+                                  style={{
+                                    padding: '2px 6px',
+                                    borderRadius: '5px',
+                                    border: 'none',
+                                    background: 'rgba(239, 68, 68, 0.15)',
+                                    color: '#f87171',
+                                    fontSize: '0.72rem',
+                                    cursor: 'pointer'
+                                  }}
+                                  title="Supprimer"
+                                >
+                                  🗑️
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* Ligne 2 : Gestion Administrative, Rendez-vous & Clôture */}
                   <div style={{
                     borderTop: '1px solid rgba(255, 255, 255, 0.08)',
@@ -1698,10 +1859,14 @@ function ConsultationView({
         initialType={examModalType}
         patient={selectedPatient}
         consultation={formData}
-        onClose={() => setShowExamModal(false)}
+        initialPrescription={editingExamPrescription}
+        onClose={() => {
+          setShowExamModal(false);
+          setEditingExamPrescription(null);
+        }}
         onPrescriptionSaved={() => {
           if (selectedPatient?.id) {
-            loadPatientConsultations(selectedPatient.id);
+            refreshConsultationsAndPrescriptions(selectedPatient.id);
           }
         }}
       />

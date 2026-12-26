@@ -1,6 +1,17 @@
 import { APCI_LIST } from '../constants/medicalConstants';
 import { getPrescriptionSettings } from './prescriptionSettingsService';
 import { getActivePractitioner } from './practitionerService';
+import { normalizePriseEnCharge } from './prescriptionPersistenceHelper';
+
+function escapeHtml(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 /**
  * Calcule l'âge d'un patient sans divulguer sa date de naissance complète
@@ -42,7 +53,21 @@ export function buildPrescriptionHtml(patient, prescription, chosenFormat = null
   const settings = customSettings || getPrescriptionSettings();
   const now = new Date();
   const dateStr = prescription.date || now.toLocaleDateString('fr-FR');
-  const activeFormat = chosenFormat || prescription.printFormat || prescription.type || settings.defaultFormat || 'normale';
+  const rawFormat = chosenFormat || prescription.priseEnCharge || prescription.printFormat || prescription.type || settings.defaultFormat || 'normale';
+
+  const docCatRaw = String(prescription.documentCategory || prescription.type || '').toLowerCase();
+  const isBioOrder = docCatRaw === 'biologie' || rawFormat === 'biologie';
+  const isImgOrder = docCatRaw === 'imagerie' || docCatRaw === 'radiologie' || rawFormat === 'imagerie' || rawFormat === 'radiologie';
+  const isMixedExamOrder = docCatRaw === 'examens' || rawFormat === 'examens';
+  const isExamOrder = isBioOrder || isImgOrder || isMixedExamOrder;
+
+  const coverageFormatList = ['normale', 'cnam_mo', 'cnam_ordinaire', 'cnam_apci', 'apci'];
+  const effectiveCoverage = normalizePriseEnCharge(
+    chosenFormat && coverageFormatList.includes(String(chosenFormat).toLowerCase())
+      ? chosenFormat
+      : (prescription.priseEnCharge || (coverageFormatList.includes(String(rawFormat).toLowerCase()) ? rawFormat : 'normale'))
+  );
+  const activeFormat = effectiveCoverage;
 
   // N° de carnet CNAM (saisi ou hérité du patient)
   const numCarnet = prescription.numCarnet || patient.cnamid || 'Non renseigné';
@@ -91,13 +116,19 @@ export function buildPrescriptionHtml(patient, prescription, chosenFormat = null
   const bottomMarginMm = Math.max(settings.bottomMargin || (isA5 ? 30 : 15), isA5 ? 28 : 15);
   const headerTopMarginMm = settings.headerTopMargin || (isA5 ? 38 : 40);
 
-  // Gestion des couleurs et titres par format
+  // Gestion des couleurs et titres par format et catégorie (Médicaments, Biologie, Imagerie)
   let titreOrdonnance = 'ORDONNANCE MÉDICALE';
   let badgeColor = settings.accentColor || '#0284c7';
   let cnamCardHtml = '';
 
-  if (activeFormat === 'cnam_apci' || activeFormat === 'apci') {
-    titreOrdonnance = 'ORDONNANCE MÉDICALE CNAM — PRISE EN CHARGE INTÉGRALE APCI';
+  if (activeFormat === 'cnam_apci') {
+    titreOrdonnance = isExamOrder
+      ? (isBioOrder
+          ? 'DEMANDE D\'ANALYSES BIOLOGIQUES — CNAM APCI (100%)'
+          : isImgOrder
+            ? 'DEMANDE D\'EXAMENS RADIOLOGIQUES & IMAGERIE — CNAM APCI (100%)'
+            : 'DEMANDE D\'EXAMENS COMPLÉMENTAIRES — CNAM APCI (100%)')
+      : 'ORDONNANCE MÉDICALE CNAM — PRISE EN CHARGE INTÉGRALE APCI';
     badgeColor = '#d97706';
     cnamCardHtml = `
       <div style="background: #fffbeb; border: 1.5px solid #d97706; border-radius: 6px; padding: ${isA5 ? '6px 10px' : '10px 14px'}; margin-bottom: ${isA5 ? '10px' : '16px'};">
@@ -113,24 +144,30 @@ export function buildPrescriptionHtml(patient, prescription, chosenFormat = null
           <div>
             <span style="color: #78350f; font-weight: 600;">N° CARNET CNAM :</span>
             <strong style="color: #0f172a; font-size: ${isA5 ? '13px' : '14.5px'}; margin-left: 6px; background: #fef3c7; padding: 1px 6px; border-radius: 4px; border: 1px solid #fcd34d;">
-              ${numCarnet}
+              ${escapeHtml(numCarnet)}
             </strong>
           </div>
           <div>
             <span style="color: #78350f;">Caisse :</span>
-            <strong style="color: #0f172a; margin-left: 4px;">${patient.caisse || 'CNSS'}</strong>
+            <strong style="color: #0f172a; margin-left: 4px;">${escapeHtml(patient.caisse || 'CNSS')}</strong>
           </div>
         </div>
         <div style="background: rgba(217, 119, 6, 0.08); padding: 4px 8px; border-radius: 4px; border-left: 3px solid #d97706;">
           <span style="color: #92400e; font-weight: 800; font-size: ${isA5 ? '10px' : '11px'}; text-transform: uppercase;">AFFECTION(S) APCI :</span>
           <div style="color: #0f172a; font-weight: 700; font-size: ${isA5 ? '12px' : '13.5px'}; margin-top: 1px;">
-            ${apciLabel}
+            ${escapeHtml(apciLabel)}
           </div>
         </div>
       </div>
     `;
-  } else if (activeFormat === 'cnam_mo' || activeFormat === 'cnam_ordinaire') {
-    titreOrdonnance = 'ORDONNANCE MÉDICALE CONVENTIONNÉE CNAM — MALADIE ORDINAIRE';
+  } else if (activeFormat === 'cnam_mo') {
+    titreOrdonnance = isExamOrder
+      ? (isBioOrder
+          ? 'DEMANDE D\'ANALYSES BIOLOGIQUES — CONVENTIONNÉE CNAM MO'
+          : isImgOrder
+            ? 'DEMANDE D\'EXAMENS RADIOLOGIQUES & IMAGERIE — CONVENTIONNÉE CNAM MO'
+            : 'DEMANDE D\'EXAMENS COMPLÉMENTAIRES — CONVENTIONNÉE CNAM MO')
+      : 'ORDONNANCE MÉDICALE CONVENTIONNÉE CNAM — MALADIE ORDINAIRE';
     badgeColor = '#059669';
     cnamCardHtml = `
       <div style="background: #f0fdf4; border: 1.5px solid #16a34a; border-radius: 6px; padding: ${isA5 ? '6px 10px' : '10px 14px'}; margin-bottom: ${isA5 ? '10px' : '16px'};">
@@ -146,23 +183,38 @@ export function buildPrescriptionHtml(patient, prescription, chosenFormat = null
           <div>
             <span style="color: #166534; font-weight: 600;">N° CARNET CNAM :</span>
             <strong style="color: #0f172a; font-size: ${isA5 ? '13px' : '14.5px'}; margin-left: 6px; background: #dcfce7; padding: 1px 6px; border-radius: 4px; border: 1px solid #86efac;">
-              ${numCarnet}
+              ${escapeHtml(numCarnet)}
             </strong>
           </div>
           <div>
             <span style="color: #166534;">Caisse :</span>
-            <strong style="color: #0f172a; margin-left: 4px;">${patient.caisse || 'CNSS'}</strong>
+            <strong style="color: #0f172a; margin-left: 4px;">${escapeHtml(patient.caisse || 'CNSS')}</strong>
           </div>
         </div>
       </div>
     `;
-  } else if (activeFormat === 'biologie' || prescription.type === 'biologie') {
+  } else if (isBioOrder) {
     titreOrdonnance = 'DEMANDE D\'ANALYSES MÉDICALES (BILAN BIOLOGIQUE)';
     badgeColor = '#059669';
-  } else if (activeFormat === 'imagerie' || prescription.type === 'imagerie' || activeFormat === 'radiologie' || prescription.type === 'radiologie') {
+  } else if (isImgOrder) {
     titreOrdonnance = 'DEMANDE D\'EXAMENS D\'IMAGERIE MÉDICALE & RADIOLOGIE';
     badgeColor = '#0284c7';
+  } else if (isMixedExamOrder) {
+    titreOrdonnance = 'DEMANDE D\'EXAMENS BIOLOGIQUES & IMAGERIE MÉDICALE';
+    badgeColor = '#0284c7';
   }
+
+  const coverageDisplayLabel = activeFormat === 'cnam_apci'
+    ? 'CNAM APCI (100%)'
+    : activeFormat === 'cnam_mo'
+      ? 'CNAM MO (Maladie Ordinaire)'
+      : 'Normale (Ordinaire)';
+
+  const examTypesList = Array.isArray(prescription.examTypes) && prescription.examTypes.length > 0
+    ? prescription.examTypes
+    : (isBioOrder ? ['Analyses Biologiques'] : isImgOrder ? ['Imagerie Médicale & Radiologie'] : isMixedExamOrder ? ['Analyses Biologiques', 'Imagerie Médicale'] : []);
+
+  const examConsignesGlobal = (prescription.consignes !== undefined ? prescription.consignes : prescription.notes) || '';
 
   const items = prescription.items || [];
   const itemCount = items.length;
@@ -665,10 +717,14 @@ export function buildPrescriptionHtml(patient, prescription, chosenFormat = null
       <div style="text-align: right;">
         ${(activeFormat === 'cnam_mo' || activeFormat === 'cnam_apci') ? `
           <span style="font-size: ${isA5 ? '11px' : '12px'}; color: #166534; font-weight: 700;">
-            Caisse : <strong>${patient.caisse || 'CNSS'}</strong>
-            ${numCarnet && numCarnet !== 'Non renseigné' ? ` • Carnet : <strong>${numCarnet}</strong>` : ''}
+            Caisse : <strong>${escapeHtml(patient.caisse || 'CNSS')}</strong>
+            ${numCarnet && numCarnet !== 'Non renseigné' ? ` • Carnet : <strong>${escapeHtml(numCarnet)}</strong>` : ''}
           </span>
-        ` : ''}
+        ` : (isExamOrder ? `
+          <span style="font-size: ${isA5 ? '10.5px' : '11.5px'}; color: #475569; font-weight: 600;">
+            Prise en charge : <strong>${escapeHtml(coverageDisplayLabel)}</strong>
+          </span>
+        ` : '')}
       </div>
     </div>
 
@@ -680,54 +736,60 @@ export function buildPrescriptionHtml(patient, prescription, chosenFormat = null
       <div class="prescription-title">${titreOrdonnance}</div>
     </div>
 
-    ${((prescription.type === 'biologie' || prescription.type === 'imagerie' || activeFormat === 'biologie' || activeFormat === 'imagerie') && prescription.indication) ? `
-      <div style="margin-bottom: ${isA5 ? '8px' : '12px'}; font-size: ${isA5 ? '11px' : '12.5px'}; color: #1e293b; background: #f8fafc; padding: 5px 10px; border-radius: 4px; border-left: 3px solid ${badgeColor};">
-        <strong style="color: #0f172a;">Renseignements cliniques :</strong> ${prescription.indication}
+    ${(isExamOrder && (examTypesList.length > 0 || prescription.indication)) ? `
+      <div style="margin-bottom: ${isA5 ? '9px' : '13px'}; font-size: ${isA5 ? '11px' : '12.5px'}; color: #1e293b; background: #f8fafc; padding: 6px 10px; border-radius: 4px; border-left: 3px solid ${badgeColor}; display: flex; flex-direction: column; gap: 4px;">
+        ${examTypesList.length > 0 ? `
+          <div><strong style="color: #0f172a;">Type(s) d'examen(s) :</strong> ${examTypesList.map(escapeHtml).join(' • ')}</div>
+        ` : ''}
+        <div><strong style="color: #0f172a;">Prise en charge :</strong> ${escapeHtml(coverageDisplayLabel)}</div>
+        ${prescription.indication ? `
+          <div><strong style="color: #0f172a;">Renseignement clinique :</strong> ${escapeHtml(prescription.indication)}</div>
+        ` : ''}
       </div>
     ` : ''}
 
-    <!-- Liste des Médicaments Prescrits (Adaptée à la largeur A5) -->
+    <!-- Liste des Médicaments / Examens Prescrits (Adaptée à la largeur A5) -->
     <ul class="presc-list">
       ${items.map((item, idx) => `
         <li class="presc-item">
           <div class="item-header">
             <span class="item-number">${idx + 1}.</span>
-            <span class="item-name">${item.nom}</span>
-            ${item.forme ? `<span class="item-forme">(${item.forme})</span>` : ''}
+            <span class="item-name">${escapeHtml(item.nom)}</span>
+            ${item.forme ? `<span class="item-forme">(${escapeHtml(item.forme)})</span>` : ''}
             ${item.apci ? `<span class="item-apci-badge">APCI</span>` : ''}
           </div>
 
-          ${item.posologie ? `
+          ${(item.posologie && !(isExamOrder && (item.posologie === "Laboratoire d'analyses médicales" || item.posologie === "Centre d'imagerie médicale"))) ? `
             <div class="item-posology">
-              👉 ${item.posologie}
+              👉 ${escapeHtml(item.posologie)}
             </div>
           ` : ''}
 
           <div class="item-meta">
-            ${item.duree ? `Durée : <strong>${item.duree}</strong>` : ''}
+            ${item.duree ? `Durée : <strong>${escapeHtml(item.duree)}</strong>` : ''}
             ${item.duree && item.quantite ? ' • ' : ''}
-            ${item.quantite ? `Quantité : <strong>${item.quantite}</strong>` : ''}
+            ${item.quantite ? `Quantité : <strong>${escapeHtml(item.quantite)}</strong>` : ''}
           </div>
 
           ${item.consigne ? `
             <div class="item-consigne">
-              ⚠️ Consigne : ${item.consigne}
+              ${isExamOrder ? '📝 Consigne' : '⚠️ Consigne'} : ${escapeHtml(item.consigne)}
             </div>
           ` : ''}
         </li>
       `).join('')}
     </ul>
 
-    ${prescription.notes ? `
+    ${examConsignesGlobal ? `
       <div style="margin-top: ${isA5 ? '12px' : '16px'}; padding: 6px 10px; background: #f8fafc; border-left: 3px solid ${badgeColor}; border-radius: 4px; font-size: ${isA5 ? '11px' : '12px'}; color: #334155;">
-        <strong>Recommandations médicales :</strong> ${prescription.notes}
+        <strong>${isExamOrder ? 'Consignes :' : 'Recommandations médicales :'}</strong> ${escapeHtml(examConsignesGlobal)}
       </div>
     ` : ''}
 
     <!-- Bas de Page & Signature (Date unique en bas de page) -->
     <div class="prescription-footer">
       <div class="arrete-box">
-        ${settings.showLineCount ? `Arrêtée la présente ordonnance à <strong>${items.length}</strong> ${(prescription.type === 'biologie' || activeFormat === 'biologie') ? 'analyse(s)' : (prescription.type === 'imagerie' || activeFormat === 'imagerie') ? 'examen(s)' : 'ligne(s)'}.<br>` : ''}
+        ${settings.showLineCount ? `Arrêtée la présente ${isExamOrder ? 'demande' : 'ordonnance'} à <strong>${items.length}</strong> ${isBioOrder ? 'analyse(s)' : (isImgOrder || isMixedExamOrder) ? 'examen(s)' : 'ligne(s)'}.<br>` : ''}
         ${settings.customFooterNote ? `<div>${settings.customFooterNote}</div>` : ''}
         ${(settings.showValidityNote && settings.validityNote) ? `<div style="margin-top: 3px; font-weight: 600; color: #334155;">📌 ${settings.validityNote}</div>` : ''}
       </div>
@@ -799,7 +861,8 @@ export function buildPrescriptionHtml(patient, prescription, chosenFormat = null
 
     function changerModele(nouveauFormat) {
       if (window.opener && window.opener.generatePrescriptionReport) {
-        window.opener.generatePrescriptionReport(window.__patient, window.__prescription, nouveauFormat, window.__prescriptionSettings);
+        const updatedPresc = { ...(window.__prescription || {}), priseEnCharge: nouveauFormat };
+        window.opener.generatePrescriptionReport(window.__patient, updatedPresc, nouveauFormat, window.__prescriptionSettings);
       }
       window.close();
     }

@@ -3,8 +3,11 @@
 ## Objectif Actuel
 Maintien, tests terrain et évolutions modulaires de DocPocket Cab avec contexte Antigravity optimisé (`.geminiignore` + `.gemini/GEMINI.md` actifs).
 
-## État Déployé & Vérifié (14/12/2026)
+## État Déployé & Vérifié (26/12/2026)
 - **PWA Live :** `https://bkhmondocteur.github.io/docpocket-cab/` (synchronisé avec `main` et `gh-pages`).
+- **Ordonnances Médicaments, Biologie & Imagerie (0 doublon + CNAM/Consignes) :**
+  - Persistance idempotente (`src/services/prescriptionPersistenceHelper.js`) sur `ExamPrescriptionModal.jsx` & `PrescriptionView.jsx` : 1 seul enregistrement même après 100 aperçus/impressions, mise à jour in-situ sur modification, correction du bug `loadPatientConsultations` dans `ConsultationView.jsx`.
+  - Demandes bio/imagerie enrichies : sélection multi-types d'examens (`examTypes`), Renseignement clinique, Consignes, et prise en charge (`normale`, `cnam_mo`, `cnam_apci`) imprimées via `prescriptionReportGenerator.js` et affichées via `PatientDetail.jsx`.
 - **Découpage modulaire achevé (0 erreur `oxlint` & `vite build` OK) :**
   - `OutilsView.jsx` (354 L) → `src/components/outils/` (`DocPocketMapaModule`, `DocPocketSmsModule`, `DocPocketScoresModule`, `DocPocketAddictoModule`).
   - `SettingsView.jsx` (190 L) → `src/components/settings/` (`SettingsBackupTab`, `SettingsSyncTab`, `SettingsLicenseTab`, `SettingsPractitionersTab`, `SettingsPrescriptionTab`, `SettingsThemesTab`, `SettingsAboutTab`).

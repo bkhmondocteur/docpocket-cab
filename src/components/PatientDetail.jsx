@@ -11,6 +11,7 @@ import {
 } from '../services/patientStorage';
 import { generateConsultationReport } from '../services/reportGenerator';
 import { generatePrescriptionReport } from '../services/prescriptionReportGenerator';
+import { getPrescriptionMetadataBadge } from '../services/prescriptionPersistenceHelper';
 import { generateReceiptReport } from '../services/receiptReportGenerator';
 import { generateMedicalRestCertificate } from '../services/certificateReportGenerator';
 import DeleteConsultationModal from './DeleteConsultationModal';
@@ -840,7 +841,9 @@ function PatientDetail({
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            {prescriptions.map((p) => (
+            {prescriptions.map((p) => {
+              const badge = getPrescriptionMetadataBadge(p);
+              return (
               <div
                 key={p.id}
                 style={{
@@ -850,7 +853,7 @@ function PatientDetail({
                   background: '#1e293b',
                   padding: '14px 16px',
                   borderRadius: '10px',
-                  borderLeft: `4px solid ${p.type === 'apci' ? '#d97706' : p.type === 'biologie' ? '#059669' : '#0284c7'}`,
+                  borderLeft: `4px solid ${badge.accentColor}`,
                   overflow: 'hidden'
                 }}
               >
@@ -862,11 +865,16 @@ function PatientDetail({
                       padding: '2px 8px',
                       borderRadius: '4px',
                       fontWeight: 600,
-                      background: p.type === 'apci' ? 'rgba(217, 119, 6, 0.2)' : 'rgba(2, 132, 199, 0.2)',
-                      color: p.type === 'apci' ? '#fbbf24' : '#38bdf8'
+                      background: badge.bgColor,
+                      color: badge.textColor
                     }}>
-                      {p.type === 'apci' ? 'Ordonnance APCI' : p.type === 'biologie' ? 'Bilan Bio' : p.type === 'imagerie' ? 'Imagerie' : 'Standard'}
+                      {badge.combinedLabel}
                     </span>
+                    {Array.isArray(p.examTypes) && p.examTypes.length > 0 && (
+                      <span style={{ color: '#38bdf8', fontSize: '0.8rem', fontWeight: 600 }}>
+                        • {p.examTypes.join(', ')}
+                      </span>
+                    )}
                     {p.indication && (
                       <span style={{ color: '#94a3b8', fontSize: '0.85rem' }}>• {p.indication}</span>
                     )}
@@ -875,15 +883,20 @@ function PatientDetail({
                   <div style={{ fontSize: '0.85rem', color: '#cbd5e1' }}>
                     {(p.items || []).map((it, idx) => (
                       <span key={idx} style={{ marginRight: '10px' }}>
-                        <strong>{idx + 1}.</strong> {it.nom} {it.posologie ? `(${it.posologie})` : ''}
+                        <strong>{idx + 1}.</strong> {it.nom} {(it.consigne || it.posologie) ? `(${it.consigne || it.posologie})` : ''}
                       </span>
                     ))}
                   </div>
+                  {(p.consignes || p.notes) && (
+                    <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: '4px' }}>
+                      📝 Consignes : {p.consignes || p.notes}
+                    </div>
+                  )}
                 </div>
 
                 <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', paddingTop: '6px', borderTop: '1px solid rgba(255, 255, 255, 0.06)' }}>
                   <button
-                    onClick={() => generatePrescriptionReport(patient, p)}
+                    onClick={() => generatePrescriptionReport(patient, p, p.priseEnCharge || p.printFormat || p.type)}
                     style={{
                       flex: '1 1 auto',
                       padding: '8px 14px',
@@ -905,7 +918,8 @@ function PatientDetail({
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

@@ -5,11 +5,17 @@
 // et aperçu avant impression (conforme aux habitudes de cabinet)
 // ==============================================================
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import examensData from '../data/examensAvicenna.json';
 import { savePrescription } from '../services/patientStorage';
 import { generatePrescriptionReport } from '../services/prescriptionReportGenerator';
 import { getPrescriptionSettings, savePrescriptionSettings } from '../services/prescriptionSettingsService';
+import { APCI_LIST } from '../constants/medicalConstants';
+import {
+  buildPrescriptionSignature,
+  persistPrescriptionOnce,
+  normalizePriseEnCharge
+} from '../services/prescriptionPersistenceHelper';
 import PrintPreviewModal from './PrintPreviewModal';
 
 const BASE_BIO_EXAMS = examensData?.biologie || [];
@@ -125,18 +131,34 @@ const IMG_CATEGORIES = [
   { id: 'seno', label: 'Sénologie & Densitométrie', icon: '🎗️', pattern: /mammo|osteo|densit/i }
 ];
 
+function inferExamTypeLabel(examName, category) {
+  const categories = category === 'biologie' ? BIO_CATEGORIES : IMG_CATEGORIES;
+  for (const cat of categories) {
+    if (cat.pattern && cat.pattern.test(examName)) {
+      return cat.label;
+    }
+  }
+  return category === 'biologie' ? 'Bilan Biologique' : 'Imagerie Médicale';
+}
+
 export default function ExamPrescriptionModal({
   isOpen = false,
   onClose = () => {},
   initialType = 'biologie', // 'biologie' | 'imagerie'
   patient = null,
   consultation = null,
+  initialPrescription = null,
   onPrescriptionSaved = null,
   onOpenLayoutEditor = null
 }) {
   const [activeType, setActiveType] = useState(initialType);
   const [date, setDate] = useState(() => new Date().toISOString().split('T')[0]);
-  const [selectedExamsMap, setSelectedExamsMap] = useState(new Map()); // name -> instruction
+  const [selectedExamsMap, setSelectedExamsMap] = useState(new Map()); // name -> { instruction, category }
+  const [selectedExamTypes, setSelectedExamTypes] = useState([]);
+  const [customExamTypeInput, setCustomExamTypeInput] = useState('');
+  const [priseEnCharge, setPriseEnCharge] = useState('normale'); // 'normale' | 'cnam_mo' | 'cnam_apci'
+  const [numCarnet, setNumCarnet] = useState('');
+  const [selectedApci, setSelectedApci] = useState(APCI_LIST[0]?.code || '001');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [indication, setIndication] = useState('');
@@ -146,8 +168,17 @@ export default function ExamPrescriptionModal({
   const [customBioList, setCustomBioList] = useState([]);
   const [customImgList, setCustomImgList] = useState([]);
   const [saving, setSaving] = useState(false);
-  const [savedSuccess, setSavedSuccess] = useState(false);
+  const [savedPrescriptionId, setSavedPrescriptionId] = useState(null);
+  const [lastSavedSignature, setLastSavedSignature] = useState('');
+  const [savedBannerMsg, setSavedBannerMsg] = useState('');
   const [showPrintPreview, setShowPrintPreview] = useState(false);
+  const [previewPrescription, setPreviewPrescription] = useState(null);
+
+  // Verrous persistants garantissant un enregistrement unique même après 100 impressions
+  const wasOpenRef = useRef(false);
+  const savedIdRef = useRef(null);
+  const lastSignatureRef = useRef('');
+  const inFlightSaveRef = useRef(null);
 
   // Charger les examens personnalisés depuis localStorage
   useEffect(() => {
@@ -161,23 +192,78 @@ export default function ExamPrescriptionModal({
     }
   }, []);
 
-  // Synchronisation lors de l'ouverture
+  // Synchronisation uniquement à l'ouverture de la modale (ne réinitialise pas après sauvegarde)
   useEffect(() => {
-    if (isOpen) {
-      setActiveType(initialType || 'biologie');
-      setDate(new Date().toISOString().split('T')[0]);
-      setIndication(consultation?.diagnostic || consultation?.motif || '');
-      setNotes(initialType === 'biologie' ? 'À jeun le matin du prélèvement.' : '');
-      setSelectedExamsMap(new Map());
+    if (isOpen && !wasOpenRef.current) {
+      wasOpenRef.current = true;
+      const s = getPrescriptionSettings();
+      setPaperFormat(s.pageSize || 'A5');
       setSearchQuery('');
       setSelectedCategory('all');
       setNewExamInput('');
-      setSavedSuccess(false);
+      setCustomExamTypeInput('');
       setShowPrintPreview(false);
-      const s = getPrescriptionSettings();
-      setPaperFormat(s.pageSize || 'A5');
+      setPreviewPrescription(null);
+      setSavedBannerMsg('');
+
+      if (initialPrescription && initialPrescription.id) {
+        const initDocCat = initialPrescription.documentCategory || initialPrescription.type || initialType || 'biologie';
+        const resolvedTab = initDocCat === 'imagerie' || initDocCat === 'radiologie' ? 'imagerie' : 'biologie';
+        setActiveType(resolvedTab);
+        setDate(initialPrescription.date || new Date().toISOString().split('T')[0]);
+        setIndication(initialPrescription.indication || '');
+        setNotes(initialPrescription.consignes || initialPrescription.notes || '');
+        setSelectedExamTypes(Array.isArray(initialPrescription.examTypes) ? initialPrescription.examTypes : []);
+
+        const map = new Map();
+        (initialPrescription.items || []).forEach((it) => {
+          const cat = it.category || (it.forme === 'Imagerie' ? 'imagerie' : resolvedTab);
+          map.set(it.nom, {
+            instruction: it.consigne || it.posologie || '',
+            category: cat
+          });
+        });
+        setSelectedExamsMap(map);
+
+        const cov = normalizePriseEnCharge(initialPrescription.priseEnCharge || initialPrescription.printFormat);
+        setPriseEnCharge(cov);
+        setNumCarnet(initialPrescription.numCarnet || patient?.cnamid || '');
+        setSelectedApci(initialPrescription.selectedApci || patient?.apci || APCI_LIST[0]?.code || '001');
+
+        savedIdRef.current = initialPrescription.id;
+        setSavedPrescriptionId(initialPrescription.id);
+        const sig = buildPrescriptionSignature(initialPrescription);
+        lastSignatureRef.current = sig;
+        setLastSavedSignature(sig);
+      } else {
+        const startType = initialType || 'biologie';
+        setActiveType(startType);
+        setDate(new Date().toISOString().split('T')[0]);
+        setIndication(consultation?.diagnostic || consultation?.motif || '');
+        setNotes(startType === 'biologie' ? 'À jeun le matin du prélèvement.' : '');
+        setSelectedExamsMap(new Map());
+        setSelectedExamTypes([]);
+
+        if (patient?.apci) {
+          setPriseEnCharge('cnam_apci');
+        } else if (patient?.cnamid) {
+          setPriseEnCharge('cnam_mo');
+        } else {
+          setPriseEnCharge('normale');
+        }
+        setNumCarnet(patient?.cnamid || '');
+        setSelectedApci(patient?.apci || APCI_LIST[0]?.code || '001');
+
+        savedIdRef.current = null;
+        lastSignatureRef.current = '';
+        inFlightSaveRef.current = null;
+        setSavedPrescriptionId(null);
+        setLastSavedSignature('');
+      }
+    } else if (!isOpen) {
+      wasOpenRef.current = false;
     }
-  }, [isOpen, initialType, consultation]);
+  }, [isOpen, initialType, consultation, patient, initialPrescription]);
 
   const isBio = activeType === 'biologie';
   const themeColor = isBio ? '#059669' : '#0284c7';
@@ -263,22 +349,33 @@ export default function ExamPrescriptionModal({
 
   // Cocher / Décocher un examen
   const toggleExam = (examName) => {
+    const currentlyChecked = selectedExamsMap.has(examName);
     setSelectedExamsMap(prev => {
       const next = new Map(prev);
       if (next.has(examName)) {
         next.delete(examName);
       } else {
-        next.set(examName, isBio ? 'À jeun' : '');
+        next.set(examName, {
+          instruction: isBio ? 'À jeun' : '',
+          category: activeType
+        });
       }
       return next;
     });
+
+    if (!currentlyChecked) {
+      const inferred = inferExamTypeLabel(examName, activeType);
+      setSelectedExamTypes(prev => (prev.includes(inferred) ? prev : [...prev, inferred]));
+    }
   };
 
   // Mettre à jour la consigne/précision d'un examen coché
   const updateInstruction = (examName, instruction) => {
     setSelectedExamsMap(prev => {
       const next = new Map(prev);
-      next.set(examName, instruction);
+      const existing = next.get(examName);
+      const category = typeof existing === 'object' ? existing.category : activeType;
+      next.set(examName, { instruction, category });
       return next;
     });
   };
@@ -289,8 +386,17 @@ export default function ExamPrescriptionModal({
       const next = new Map(prev);
       profile.exams.forEach(ex => {
         if (!next.has(ex)) {
-          next.set(ex, '');
+          next.set(ex, { instruction: '', category: activeType });
         }
+      });
+      return next;
+    });
+
+    setSelectedExamTypes(prev => {
+      const next = [...prev];
+      profile.exams.forEach(ex => {
+        const inferred = inferExamTypeLabel(ex, activeType);
+        if (!next.includes(inferred)) next.push(inferred);
       });
       return next;
     });
@@ -299,6 +405,22 @@ export default function ExamPrescriptionModal({
   // Tout décocher
   const handleUncheckAll = () => {
     setSelectedExamsMap(new Map());
+    setSelectedExamTypes([]);
+  };
+
+  // Ajouter / retirer un type d'examen
+  const toggleExamTypeChip = (typeLabel) => {
+    setSelectedExamTypes(prev =>
+      prev.includes(typeLabel) ? prev.filter(t => t !== typeLabel) : [...prev, typeLabel]
+    );
+  };
+
+  const handleAddCustomExamType = (e) => {
+    e?.preventDefault();
+    const clean = customExamTypeInput.trim();
+    if (!clean) return;
+    setSelectedExamTypes(prev => (prev.includes(clean) ? prev : [...prev, clean]));
+    setCustomExamTypeInput('');
   };
 
   // Changement de format papier (A5 ou A4) avec sauvegarde permanente
@@ -308,44 +430,102 @@ export default function ExamPrescriptionModal({
     localStorage.setItem('docpocket_active_print_paper_size', fmt);
   };
 
+  const getSelectedApciLabel = () => {
+    const found = APCI_LIST.find(a => a.code === selectedApci);
+    return found ? found.label : (selectedApci ? `APCI Code ${selectedApci}` : '');
+  };
+
   // Construction de l'objet prescription
   const buildPrescriptionObject = () => {
-    const items = Array.from(selectedExamsMap.entries()).map(([nom, posologie]) => ({
-      nom,
-      posologie: posologie || (isBio ? 'Laboratoire d\'analyses médicales' : 'Centre d\'imagerie médicale'),
-      forme: isBio ? 'Bilan Bio' : 'Imagerie'
-    }));
+    const categoriesPresent = new Set();
+    const items = Array.from(selectedExamsMap.entries()).map(([nom, val]) => {
+      const instruction = typeof val === 'string' ? val : (val?.instruction || '');
+      const cat = typeof val === 'object' && val?.category ? val.category : activeType;
+      categoriesPresent.add(cat);
+      return {
+        nom,
+        category: cat,
+        forme: cat === 'biologie' ? 'Biologie' : 'Imagerie',
+        posologie: '',
+        consigne: instruction.trim()
+      };
+    });
+
+    let docCategory = activeType;
+    if (categoriesPresent.has('biologie') && categoriesPresent.has('imagerie')) {
+      docCategory = 'examens';
+    } else if (categoriesPresent.size === 1) {
+      docCategory = Array.from(categoriesPresent)[0];
+    }
+
+    const effectiveExamTypes =
+      selectedExamTypes.length > 0
+        ? selectedExamTypes
+        : [docCategory === 'biologie' ? 'Analyses Biologiques' : docCategory === 'imagerie' ? 'Imagerie & Radiologie' : 'Examens Biologiques & Imagerie'];
 
     return {
+      ...(savedIdRef.current !== null && savedIdRef.current !== undefined ? { id: savedIdRef.current } : {}),
       patientId: patient ? patient.id : null,
+      patientName: patient ? `${patient.nom} ${patient.prenom}` : '',
       consultationId: consultation ? consultation.id : null,
-      type: isBio ? 'biologie' : 'imagerie',
-      printFormat: isBio ? 'biologie' : 'imagerie',
+      type: docCategory,
+      documentCategory: docCategory,
+      priseEnCharge,
+      printFormat: priseEnCharge,
+      numCarnet: priseEnCharge !== 'normale' ? (numCarnet || patient?.cnamid || '') : '',
+      selectedApci: priseEnCharge === 'cnam_apci' ? selectedApci : '',
+      apciLabel: priseEnCharge === 'cnam_apci' ? getSelectedApciLabel() : '',
+      examTypes: effectiveExamTypes,
       date: date || new Date().toISOString().split('T')[0],
       indication: indication.trim(),
+      consignes: notes.trim(),
       notes: notes.trim(),
       items
     };
   };
 
-  // Enregistrement dans IndexedDB
+  // Sauvegarde idempotente (1 seule création en base même avec 100 aperçus/impressions)
+  const ensureSavedOnce = async () => {
+    const prescObj = buildPrescriptionObject();
+    const result = await persistPrescriptionOnce({
+      prescObj,
+      savedIdRef,
+      lastSignatureRef,
+      inFlightPromiseRef: inFlightSaveRef,
+      saveFn: savePrescription
+    });
+
+    setSavedPrescriptionId(result.id);
+    setLastSavedSignature(lastSignatureRef.current);
+
+    if (result.created) {
+      setSavedBannerMsg("✓ Examen enregistré dans le dossier (1 seule entrée). Vous pouvez imprimer sans doublon.");
+    } else if (result.updated) {
+      setSavedBannerMsg("✓ Fiche examen mise à jour (même enregistrement conservé).");
+    } else {
+      setSavedBannerMsg("✓ Déjà enregistré — aucun doublon créé.");
+    }
+
+    if ((result.created || result.updated) && onPrescriptionSaved) {
+      try {
+        onPrescriptionSaved(result.prescription);
+      } catch (cbErr) {
+        console.warn("Erreur rafraîchissement parent après sauvegarde examen:", cbErr);
+      }
+    }
+
+    return result;
+  };
+
+  // Enregistrement manuel dans le dossier sans fermer la modale (permet d'enchaîner avec Aperçu / Imprimer)
   const handleSave = async () => {
-    if (selectedExamsMap.size === 0) {
-      alert("Veuillez cocher au moins une analyse ou un examen médical.");
+    if (selectedExamsMap.size === 0 && selectedExamTypes.length === 0) {
+      alert("Veuillez cocher au moins un examen ou sélectionner un type d'examen.");
       return;
     }
     try {
       setSaving(true);
-      const prescObj = buildPrescriptionObject();
-      const id = await savePrescription(prescObj);
-      setSavedSuccess(true);
-      if (onPrescriptionSaved) {
-        onPrescriptionSaved({ ...prescObj, id });
-      }
-      setTimeout(() => {
-        setSavedSuccess(false);
-        onClose();
-      }, 1200);
+      await ensureSavedOnce();
     } catch (err) {
       alert("Erreur lors de l'enregistrement : " + err.message);
     } finally {
@@ -357,8 +537,13 @@ export default function ExamPrescriptionModal({
 
   const quickProfiles = isBio ? BIO_QUICK_PROFILES : IMG_QUICK_PROFILES;
   const categories = isBio ? BIO_CATEGORIES : IMG_CATEGORIES;
+  const availableTypeChips = categories.filter(c => c.id !== 'all' && c.id !== 'custom').map(c => c.label);
   const selectedCount = selectedExamsMap.size;
+  const hasSelection = selectedCount > 0 || selectedExamTypes.length > 0;
   const prescObjForPreview = buildPrescriptionObject();
+  const currentSignature = buildPrescriptionSignature(prescObjForPreview);
+  const isAlreadySavedAndSynced = savedPrescriptionId !== null && lastSavedSignature === currentSignature;
+  const hasUnsavedChanges = savedPrescriptionId !== null && lastSavedSignature !== currentSignature;
 
   return (
     <>
@@ -817,14 +1002,105 @@ export default function ExamPrescriptionModal({
 
               {/* Liste des examens cochés */}
               <div style={{ flex: 1, overflowY: 'auto', padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {/* Type(s) d'examens demandés */}
+                <div style={{ background: '#1e293b', borderRadius: '8px', padding: '9px 10px', border: '1px solid rgba(56, 189, 248, 0.2)' }}>
+                  <div style={{ fontSize: '0.74rem', color: '#38bdf8', fontWeight: 700, marginBottom: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span>🏷️ Type(s) d&apos;examen(s) :</span>
+                    {selectedExamTypes.length > 0 && (
+                      <span style={{ color: '#94a3b8', fontWeight: 500 }}>{selectedExamTypes.length} sélectionné(s)</span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px', marginBottom: '6px' }}>
+                    {availableTypeChips.map((chip) => {
+                      const active = selectedExamTypes.includes(chip);
+                      return (
+                        <button
+                          key={chip}
+                          type="button"
+                          onClick={() => toggleExamTypeChip(chip)}
+                          style={{
+                            padding: '3px 8px',
+                            borderRadius: '12px',
+                            border: active ? `1px solid ${themeColor}` : '1px solid #334155',
+                            background: active ? themeBg : '#0f172a',
+                            color: active ? '#fff' : '#94a3b8',
+                            fontSize: '0.72rem',
+                            fontWeight: active ? 700 : 500,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          {active ? '✓ ' : '+ '}{chip}
+                        </button>
+                      );
+                    })}
+                    {selectedExamTypes
+                      .filter(t => !availableTypeChips.includes(t))
+                      .map((customType) => (
+                        <button
+                          key={customType}
+                          type="button"
+                          onClick={() => toggleExamTypeChip(customType)}
+                          style={{
+                            padding: '3px 8px',
+                            borderRadius: '12px',
+                            border: `1px solid ${themeColor}`,
+                            background: themeBg,
+                            color: '#fff',
+                            fontSize: '0.72rem',
+                            fontWeight: 700,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          ✓ {customType} ✕
+                        </button>
+                      ))}
+                  </div>
+                  <form onSubmit={handleAddCustomExamType} style={{ display: 'flex', gap: '5px' }}>
+                    <input
+                      type="text"
+                      value={customExamTypeInput}
+                      onChange={(e) => setCustomExamTypeInput(e.target.value)}
+                      placeholder="Ajouter un type d'examen (ex: Endoscopie, Doppler...)"
+                      style={{
+                        flex: 1,
+                        padding: '4px 8px',
+                        borderRadius: '5px',
+                        border: '1px solid #334155',
+                        background: '#0f172a',
+                        color: '#e2e8f0',
+                        fontSize: '0.75rem',
+                        outline: 'none'
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      disabled={!customExamTypeInput.trim()}
+                      style={{
+                        padding: '4px 9px',
+                        borderRadius: '5px',
+                        border: 'none',
+                        background: customExamTypeInput.trim() ? themeColor : '#334155',
+                        color: '#fff',
+                        fontSize: '0.72rem',
+                        fontWeight: 700,
+                        cursor: customExamTypeInput.trim() ? 'pointer' : 'default'
+                      }}
+                    >
+                      + Type
+                    </button>
+                  </form>
+                </div>
+
                 {selectedCount === 0 ? (
-                  <div style={{ padding: '40px 20px', textAlign: 'center', color: '#64748b', fontSize: '0.85rem' }}>
-                    <div style={{ fontSize: '2rem', marginBottom: '8px' }}>📝</div>
-                    Aucun examen sélectionné.<br />
+                  <div style={{ padding: '24px 16px', textAlign: 'center', color: '#64748b', fontSize: '0.83rem' }}>
+                    <div style={{ fontSize: '1.6rem', marginBottom: '6px' }}>📝</div>
+                    Aucun examen coché.<br />
                     Cochez les analyses ou examens souhaités dans le menu de gauche.
                   </div>
                 ) : (
-                  Array.from(selectedExamsMap.entries()).map(([examName, instruction], idx) => (
+                  Array.from(selectedExamsMap.entries()).map(([examName, val], idx) => {
+                    const instruction = typeof val === 'string' ? val : (val?.instruction || '');
+                    return (
                     <div
                       key={examName}
                       style={{
@@ -869,21 +1145,122 @@ export default function ExamPrescriptionModal({
                         }}
                       />
                     </div>
-                  ))
+                  );
+                  })
                 )}
               </div>
 
-              {/* Renseignements cliniques & Consignes globales */}
-              <div style={{ padding: '12px 16px', borderTop: '1px solid rgba(255, 255, 255, 0.08)', background: '#1e293b', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {/* Prise en charge, Renseignements cliniques & Consignes globales */}
+              <div style={{ padding: '10px 16px', borderTop: '1px solid rgba(255, 255, 255, 0.08)', background: '#1e293b', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {/* Type de prise en charge : Normale / CNAM MO / CNAM APCI */}
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.73rem', color: '#94a3b8', fontWeight: 700, marginBottom: '4px' }}>
+                    🏥 Type de prise en charge :
+                  </label>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px' }}>
+                    <button
+                      type="button"
+                      onClick={() => setPriseEnCharge('normale')}
+                      style={{
+                        padding: '6px 8px',
+                        borderRadius: '6px',
+                        border: priseEnCharge === 'normale' ? '1.5px solid #38bdf8' : '1px solid #334155',
+                        background: priseEnCharge === 'normale' ? '#0284c7' : '#0f172a',
+                        color: priseEnCharge === 'normale' ? '#fff' : '#94a3b8',
+                        fontWeight: priseEnCharge === 'normale' ? 700 : 500,
+                        fontSize: '0.76rem',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      📄 Normale
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPriseEnCharge('cnam_mo')}
+                      style={{
+                        padding: '6px 8px',
+                        borderRadius: '6px',
+                        border: priseEnCharge === 'cnam_mo' ? '1.5px solid #34d399' : '1px solid #334155',
+                        background: priseEnCharge === 'cnam_mo' ? '#059669' : '#0f172a',
+                        color: priseEnCharge === 'cnam_mo' ? '#fff' : '#94a3b8',
+                        fontWeight: priseEnCharge === 'cnam_mo' ? 700 : 500,
+                        fontSize: '0.76rem',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      🏛️ CNAM MO
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPriseEnCharge('cnam_apci')}
+                      style={{
+                        padding: '6px 8px',
+                        borderRadius: '6px',
+                        border: priseEnCharge === 'cnam_apci' ? '1.5px solid #fbbf24' : '1px solid #334155',
+                        background: priseEnCharge === 'cnam_apci' ? '#d97706' : '#0f172a',
+                        color: priseEnCharge === 'cnam_apci' ? '#fff' : '#94a3b8',
+                        fontWeight: priseEnCharge === 'cnam_apci' ? 700 : 500,
+                        fontSize: '0.76rem',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      ★ CNAM APCI
+                    </button>
+                  </div>
+
+                  {priseEnCharge !== 'normale' && (
+                    <div style={{ display: 'flex', gap: '6px', marginTop: '6px', flexWrap: 'wrap' }}>
+                      <input
+                        type="text"
+                        value={numCarnet}
+                        onChange={(e) => setNumCarnet(e.target.value)}
+                        placeholder="N° Carnet CNAM..."
+                        style={{
+                          flex: '1 1 120px',
+                          padding: '5px 8px',
+                          borderRadius: '5px',
+                          border: '1px solid #334155',
+                          background: '#0f172a',
+                          color: '#fff',
+                          fontSize: '0.76rem',
+                          outline: 'none'
+                        }}
+                      />
+                      {priseEnCharge === 'cnam_apci' && (
+                        <select
+                          value={selectedApci}
+                          onChange={(e) => setSelectedApci(e.target.value)}
+                          style={{
+                            flex: '1.5 1 160px',
+                            padding: '5px 8px',
+                            borderRadius: '5px',
+                            border: '1px solid #d97706',
+                            background: '#0f172a',
+                            color: '#fbbf24',
+                            fontSize: '0.74rem',
+                            outline: 'none'
+                          }}
+                        >
+                          {APCI_LIST.map((a) => (
+                            <option key={a.code} value={a.code}>
+                              {a.label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <div>
                   <label style={{ display: 'block', fontSize: '0.74rem', color: '#94a3b8', fontWeight: 600, marginBottom: '3px' }}>
-                    🎯 Renseignements cliniques / Diagnostic :
+                    🎯 Renseignement clinique :
                   </label>
-                  <input
-                    type="text"
+                  <textarea
+                    rows={2}
                     value={indication}
                     onChange={(e) => setIndication(e.target.value)}
-                    placeholder="Ex: Diabète de type 2, HTA, Douleur lombaire..."
+                    placeholder="Ex: Diabète de type 2, HTA, Douleur lombaire fébrile..."
                     style={{
                       width: '100%',
                       padding: '6px 10px',
@@ -891,22 +1268,23 @@ export default function ExamPrescriptionModal({
                       border: '1px solid #334155',
                       background: '#0f172a',
                       color: '#fff',
-                      fontSize: '0.82rem',
+                      fontSize: '0.8rem',
                       outline: 'none',
-                      boxSizing: 'border-box'
+                      boxSizing: 'border-box',
+                      resize: 'vertical'
                     }}
                   />
                 </div>
 
                 <div>
                   <label style={{ display: 'block', fontSize: '0.74rem', color: '#94a3b8', fontWeight: 600, marginBottom: '3px' }}>
-                    📝 Consigne générale imprimée :
+                    📝 Consignes :
                   </label>
-                  <input
-                    type="text"
+                  <textarea
+                    rows={2}
                     value={notes}
                     onChange={(e) => setNotes(e.target.value)}
-                    placeholder={isBio ? "Ex: À jeun. Résultats à communiquer au médecin traitant." : "Ex: En urgence. Communiquer les clichés."}
+                    placeholder={isBio ? "Ex: À jeun 12h. Résultats à communiquer au médecin traitant." : "Ex: En urgence, vessie pleine / à jeun. Communiquer les clichés."}
                     style={{
                       width: '100%',
                       padding: '6px 10px',
@@ -914,102 +1292,152 @@ export default function ExamPrescriptionModal({
                       border: '1px solid #334155',
                       background: '#0f172a',
                       color: '#fff',
-                      fontSize: '0.82rem',
+                      fontSize: '0.8rem',
                       outline: 'none',
-                      boxSizing: 'border-box'
+                      boxSizing: 'border-box',
+                      resize: 'vertical'
                     }}
                   />
                 </div>
 
-                {savedSuccess && (
-                  <div style={{ padding: '6px 10px', borderRadius: '6px', background: 'rgba(34, 197, 94, 0.2)', border: '1px solid #22c55e', color: '#4ade80', fontSize: '0.8rem', textAlign: 'center' }}>
-                    ✓ Enregistré dans le dossier patient !
+                {(savedPrescriptionId !== null || savedBannerMsg) && (
+                  <div style={{
+                    padding: '6px 10px',
+                    borderRadius: '6px',
+                    background: hasUnsavedChanges ? 'rgba(245, 158, 11, 0.16)' : 'rgba(34, 197, 94, 0.18)',
+                    border: hasUnsavedChanges ? '1px solid #f59e0b' : '1px solid #22c55e',
+                    color: hasUnsavedChanges ? '#fbbf24' : '#4ade80',
+                    fontSize: '0.76rem',
+                    textAlign: 'center',
+                    fontWeight: 600
+                  }}>
+                    {hasUnsavedChanges
+                      ? '✏️ Modifications détectées — cliquez sur Mettre à jour ou Imprimer (même fiche conservée)'
+                      : (savedBannerMsg || '✓ Enregistré dans le dossier (1 seule entrée). Impressions illimitées sans doublon.')}
                   </div>
                 )}
               </div>
 
-              {/* Boutons d'Action : Aperçu, Imprimer, Enregistrer */}
-              <div style={{ padding: '12px 16px', borderTop: '1px solid rgba(255, 255, 255, 0.08)', background: '#0f172a', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {/* Boutons d'Action : 1. Enregistrer (unique), 2. Aperçu / Imprimer sans doublon */}
+              <div style={{ padding: '10px 16px', borderTop: '1px solid rgba(255, 255, 255, 0.08)', background: '#0f172a', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <button
+                  type="button"
+                  onClick={handleSave}
+                  disabled={saving || !hasSelection || isAlreadySavedAndSynced}
+                  style={{
+                    width: '100%',
+                    padding: '9px',
+                    borderRadius: '8px',
+                    border: isAlreadySavedAndSynced ? '1px solid #22c55e' : 'none',
+                    background: isAlreadySavedAndSynced
+                      ? 'rgba(34, 197, 94, 0.18)'
+                      : isBio
+                        ? 'linear-gradient(135deg, #059669 0%, #047857 100%)'
+                        : 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)',
+                    color: isAlreadySavedAndSynced ? '#4ade80' : '#fff',
+                    fontWeight: 700,
+                    fontSize: '0.86rem',
+                    cursor: (saving || !hasSelection || isAlreadySavedAndSynced) ? 'default' : 'pointer',
+                    opacity: !hasSelection ? 0.5 : 1,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '6px'
+                  }}
+                >
+                  <span>{isAlreadySavedAndSynced ? '✓' : '💾'}</span>
+                  {saving
+                    ? 'Enregistrement...'
+                    : isAlreadySavedAndSynced
+                      ? 'Enregistré dans la fiche (prêt à imprimer)'
+                      : hasUnsavedChanges
+                        ? 'Mettre à jour dans la fiche patient'
+                        : 'Enregistrer la demande dans la fiche patient'}
+                </button>
+
                 <div style={{ display: 'flex', gap: '8px' }}>
-                  {/* Bouton APERÇU AVANT IMPRESSION */}
+                  {/* Bouton APERÇU AVANT IMPRESSION (idempotent : 0 doublon) */}
                   <button
                     type="button"
                     onClick={async () => {
-                      if (selectedCount === 0) {
-                        alert("Veuillez cocher au moins une analyse ou un examen.");
+                      if (!hasSelection) {
+                        alert("Veuillez cocher au moins un examen ou sélectionner un type d'examen.");
                         return;
                       }
                       try {
-                        const prescObj = buildPrescriptionObject();
-                        const id = await savePrescription(prescObj);
-                        if (onPrescriptionSaved) {
-                          onPrescriptionSaved({ ...prescObj, id });
-                        }
+                        setSaving(true);
+                        const res = await ensureSavedOnce();
+                        setPreviewPrescription(res.prescription);
+                        setShowPrintPreview(true);
                       } catch (e) {
                         console.warn("Sauvegarde préalable avant aperçu:", e);
+                        setPreviewPrescription(buildPrescriptionObject());
+                        setShowPrintPreview(true);
+                      } finally {
+                        setSaving(false);
                       }
-                      setShowPrintPreview(true);
                     }}
-                    disabled={selectedCount === 0}
+                    disabled={saving || !hasSelection}
                     style={{
                       flex: 1,
-                      padding: '10px',
+                      padding: '9px',
                       borderRadius: '8px',
                       border: '1px solid #38bdf8',
                       background: 'rgba(56, 189, 248, 0.15)',
                       color: '#38bdf8',
                       fontWeight: 700,
-                      fontSize: '0.85rem',
-                      cursor: selectedCount === 0 ? 'not-allowed' : 'pointer',
-                      opacity: selectedCount === 0 ? 0.5 : 1,
+                      fontSize: '0.83rem',
+                      cursor: (saving || !hasSelection) ? 'not-allowed' : 'pointer',
+                      opacity: !hasSelection ? 0.5 : 1,
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
                       gap: '6px'
                     }}
-                    title="Voir l'aperçu exact de la feuille A5/A4 avant d'imprimer"
+                    title="Voir l'aperçu exact de la feuille A5/A4 sans créer de doublon"
                   >
                     <span>👁️</span> Aperçu avant impression
                   </button>
 
-                  {/* Bouton IMPRESSION DIRECTE AVEC SAUVEGARDE AUTOMATIQUE */}
+                  {/* Bouton IMPRESSION DIRECTE (idempotent : 100 impressions = 1 seul enregistrement) */}
                   <button
                     type="button"
                     onClick={async () => {
-                      if (selectedCount === 0) {
-                        alert("Veuillez cocher au moins une analyse ou un examen.");
+                      if (!hasSelection) {
+                        alert("Veuillez cocher au moins un examen ou sélectionner un type d'examen.");
                         return;
                       }
                       try {
                         setSaving(true);
-                        const prescObj = buildPrescriptionObject();
-                        // Enregistrement automatique immédiat dans le dossier du patient
-                        const id = await savePrescription(prescObj);
-                        setSavedSuccess(true);
-                        if (onPrescriptionSaved) {
-                          onPrescriptionSaved({ ...prescObj, id });
-                        }
-                        // Lancement de l'impression physique
-                        generatePrescriptionReport(patient || { nom: 'Patient', prenom: '' }, { ...prescObj, id });
+                        const res = await ensureSavedOnce();
+                        generatePrescriptionReport(
+                          patient || { nom: 'Patient', prenom: '' },
+                          res.prescription,
+                          priseEnCharge
+                        );
                       } catch (err) {
                         console.warn("Erreur sauvegarde auto avant impression:", err);
-                        generatePrescriptionReport(patient || { nom: 'Patient', prenom: '' }, buildPrescriptionObject());
+                        generatePrescriptionReport(
+                          patient || { nom: 'Patient', prenom: '' },
+                          buildPrescriptionObject(),
+                          priseEnCharge
+                        );
                       } finally {
                         setSaving(false);
                       }
                     }}
-                    disabled={saving || selectedCount === 0}
+                    disabled={saving || !hasSelection}
                     style={{
                       flex: 1,
-                      padding: '10px',
+                      padding: '9px',
                       borderRadius: '8px',
                       border: 'none',
                       background: 'linear-gradient(135deg, #0284c7 0%, #0369a1 100%)',
                       color: '#fff',
                       fontWeight: 700,
-                      fontSize: '0.85rem',
-                      cursor: (saving || selectedCount === 0) ? 'not-allowed' : 'pointer',
-                      opacity: (saving || selectedCount === 0) ? 0.5 : 1,
+                      fontSize: '0.83rem',
+                      cursor: (saving || !hasSelection) ? 'not-allowed' : 'pointer',
+                      opacity: !hasSelection ? 0.5 : 1,
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
@@ -1019,33 +1447,6 @@ export default function ExamPrescriptionModal({
                     <span>🖨️</span> {saving ? 'Enregistrement...' : 'Imprimer'}
                   </button>
                 </div>
-
-                {/* Bouton ENREGISTRER DANS LE DOSSIER */}
-                <button
-                  type="button"
-                  onClick={handleSave}
-                  disabled={saving || selectedCount === 0}
-                  style={{
-                    width: '100%',
-                    padding: '10px',
-                    borderRadius: '8px',
-                    border: 'none',
-                    background: isBio 
-                      ? 'linear-gradient(135deg, #059669 0%, #047857 100%)' 
-                      : 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)',
-                    color: '#fff',
-                    fontWeight: 700,
-                    fontSize: '0.88rem',
-                    cursor: (saving || selectedCount === 0) ? 'not-allowed' : 'pointer',
-                    opacity: (saving || selectedCount === 0) ? 0.5 : 1,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '6px'
-                  }}
-                >
-                  <span>💾</span> {saving ? 'Enregistrement...' : 'Enregistrer dans le dossier patient'}
-                </button>
               </div>
 
             </div>
@@ -1060,7 +1461,7 @@ export default function ExamPrescriptionModal({
           onClose={() => setShowPrintPreview(false)}
           title={isBio ? "Demande d'Analyses Biologiques" : "Demande d'Imagerie Médicale"}
           patient={patient || { nom: 'Patient', prenom: '' }}
-          prescription={prescObjForPreview}
+          prescription={previewPrescription || prescObjForPreview}
           onOpenLayoutEditor={onOpenLayoutEditor}
         />
       )}
