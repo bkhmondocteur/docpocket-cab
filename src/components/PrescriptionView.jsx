@@ -15,7 +15,7 @@ import {
   getMedocsStats 
 } from '../services/medocsService';
 import { generatePrescriptionReport } from '../services/prescriptionReportGenerator';
-import { getPrescriptionSettings } from '../services/prescriptionSettingsService';
+import { getPrescriptionSettings, savePrescriptionSettings } from '../services/prescriptionSettingsService';
 import { APCI_LIST } from '../constants/medicalConstants';
 import {
   buildPrescriptionSignature,
@@ -69,6 +69,19 @@ function PrescriptionView({
 
   // Format d'impression sélectionné : 'normale' | 'cnam_mo' | 'cnam_apci'
   const [printFormat, setPrintFormat] = useState(() => getPrescriptionSettings().defaultFormat || 'normale');
+  const [paperSize, setPaperSize] = useState(() => getPrescriptionSettings().pageSize || 'A5');
+  const [hideHeader, setHideHeader] = useState(() => Boolean(getPrescriptionSettings().hideHeader));
+
+  const handleChangePaperSize = (fmt) => {
+    setPaperSize(fmt);
+    savePrescriptionSettings({ pageSize: fmt });
+  };
+
+  const handleChangeHeaderMode = (nextHide) => {
+    const flag = Boolean(nextHide);
+    setHideHeader(flag);
+    savePrescriptionSettings({ hideHeader: flag });
+  };
 
   // Champs spécifiques CNAM : Numéro de carnet et choix de l'APCI par le médecin
   const [numCarnet, setNumCarnet] = useState(initialPatient?.cnamid || '');
@@ -414,7 +427,11 @@ function PrescriptionView({
       const res = await ensureMedicationSavedOnce();
 
       // Impression automatique avec le modèle choisi, N° Carnet et APCI
-      generatePrescriptionReport(selectedPatient, res.prescription, printFormat);
+      generatePrescriptionReport(selectedPatient, res.prescription, printFormat, {
+        ...getPrescriptionSettings(),
+        pageSize: paperSize,
+        hideHeader
+      });
 
       if (res.created && initialConsultation && onFinished) {
         if (window.confirm("✓ Ordonnance enregistrée avec succès ! Souhaitez-vous retourner à la consultation en cours ?")) {
@@ -1177,23 +1194,79 @@ function PrescriptionView({
                       ★ CNAM APCI
                     </button>
 
-                    <div style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                      padding: '4px 10px',
-                      borderRadius: '6px',
-                      background: 'rgba(56, 189, 248, 0.1)',
-                      border: '1px solid rgba(56, 189, 248, 0.25)',
-                      fontSize: '0.75rem',
-                      color: '#38bdf8',
-                      marginLeft: isMobile ? '0' : 'auto'
-                    }}>
-                      <span>📐</span>
-                      <span>{getPrescriptionSettings().pageSize || 'A4'}</span>
-                      {getPrescriptionSettings().hideHeader && (
-                        <span style={{ color: '#fbbf24', fontWeight: 600 }}>• Pré-imprimé</span>
-                      )}
+                    {/* Choix Format Papier (A5/A4) & Mode En-tête (Avec / Pré-imprimé) */}
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginLeft: isMobile ? '0' : 'auto', alignItems: 'center' }}>
+                      <div style={{ display: 'flex', background: '#0f172a', padding: '2px', borderRadius: '6px', border: '1px solid #334155' }}>
+                        <button
+                          type="button"
+                          onClick={() => handleChangePaperSize('A5')}
+                          style={{
+                            padding: '4px 9px',
+                            borderRadius: '4px',
+                            border: 'none',
+                            background: paperSize === 'A5' ? '#0284c7' : 'transparent',
+                            color: paperSize === 'A5' ? '#fff' : '#94a3b8',
+                            fontWeight: paperSize === 'A5' ? 700 : 500,
+                            fontSize: '0.76rem',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          📑 A5
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleChangePaperSize('A4')}
+                          style={{
+                            padding: '4px 9px',
+                            borderRadius: '4px',
+                            border: 'none',
+                            background: paperSize === 'A4' ? '#0284c7' : 'transparent',
+                            color: paperSize === 'A4' ? '#fff' : '#94a3b8',
+                            fontWeight: paperSize === 'A4' ? 700 : 500,
+                            fontSize: '0.76rem',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          📄 A4
+                        </button>
+                      </div>
+
+                      <div style={{ display: 'flex', background: '#0f172a', padding: '2px', borderRadius: '6px', border: '1px solid #334155' }}>
+                        <button
+                          type="button"
+                          onClick={() => handleChangeHeaderMode(false)}
+                          style={{
+                            padding: '4px 9px',
+                            borderRadius: '4px',
+                            border: 'none',
+                            background: !hideHeader ? '#059669' : 'transparent',
+                            color: !hideHeader ? '#fff' : '#94a3b8',
+                            fontWeight: !hideHeader ? 700 : 500,
+                            fontSize: '0.76rem',
+                            cursor: 'pointer'
+                          }}
+                          title="Papier vierge : imprime l'en-tête complet du cabinet"
+                        >
+                          🏥 Avec en-tête
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleChangeHeaderMode(true)}
+                          style={{
+                            padding: '4px 9px',
+                            borderRadius: '4px',
+                            border: 'none',
+                            background: hideHeader ? '#d97706' : 'transparent',
+                            color: hideHeader ? '#fff' : '#94a3b8',
+                            fontWeight: hideHeader ? 700 : 500,
+                            fontSize: '0.76rem',
+                            cursor: 'pointer'
+                          }}
+                          title="Papier pré-imprimé : sans en-tête logiciel, conserve la marge supérieure"
+                        >
+                          📄 Sans en-tête (Pré-imprimé)
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1394,7 +1467,11 @@ function PrescriptionView({
                     try {
                       setSaving(true);
                       const res = await ensureMedicationSavedOnce();
-                      generatePrescriptionReport(selectedPatient, res.prescription, printFormat);
+                      generatePrescriptionReport(selectedPatient, res.prescription, printFormat, {
+                        ...getPrescriptionSettings(),
+                        pageSize: paperSize,
+                        hideHeader
+                      });
                     } catch (err) {
                       alert("Erreur lors de l'aperçu : " + err.message);
                     } finally {

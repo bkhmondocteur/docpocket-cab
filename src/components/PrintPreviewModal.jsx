@@ -18,15 +18,17 @@ export default function PrintPreviewModal({
   onOpenLayoutEditor = null
 }) {
   const [paperSize, setPaperSize] = useState(() => getPrescriptionSettings().pageSize || 'A5');
+  const [hideHeader, setHideHeader] = useState(() => Boolean(getPrescriptionSettings().hideHeader));
   const [zoomLevel, setZoomLevel] = useState(1.0);
   const [isPrinting, setIsPrinting] = useState(false);
   const iframeRef = useRef(null);
 
-  // Synchronisation du format papier à l'ouverture
+  // Synchronisation du format papier et du mode en-tête à l'ouverture
   useEffect(() => {
     if (isOpen) {
       const current = getPrescriptionSettings();
       setPaperSize(current.pageSize || 'A5');
+      setHideHeader(Boolean(current.hideHeader));
       setZoomLevel(1.0);
     }
   }, [isOpen]);
@@ -40,8 +42,15 @@ export default function PrintPreviewModal({
     localStorage.setItem('docpocket_active_print_paper_size', newSize);
   };
 
-  // Génération du contenu HTML selon le format papier choisi
-  const currentSettings = { ...getPrescriptionSettings(), pageSize: paperSize };
+  // Modification et pérennisation du mode en-tête (papier vierge vs papier pré-imprimé)
+  const handleChangeHideHeader = (nextHide) => {
+    const flag = Boolean(nextHide);
+    setHideHeader(flag);
+    savePrescriptionSettings({ hideHeader: flag });
+  };
+
+  // Génération du contenu HTML selon le format papier et le mode en-tête choisis
+  const currentSettings = { ...getPrescriptionSettings(), pageSize: paperSize, hideHeader };
   const documentHtml = rawHtml || (patient && prescription 
     ? buildPrescriptionHtml(patient, prescription, prescription.printFormat || prescription.type || 'normale', currentSettings)
     : '<div style="padding:40px;text-align:center;color:#64748b;">Aucun contenu à afficher.</div>');
@@ -183,6 +192,45 @@ export default function PrintPreviewModal({
               title="Format A4 (210 x 297 mm) - Pleine page standard"
             >
               📄 A4 (Standard)
+            </button>
+          </div>
+
+          {/* Bascule Avec En-tête (Papier vierge) / Sans En-tête (Papier pré-imprimé) */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '4px', background: '#1e293b', padding: '3px 6px', borderRadius: '8px', border: '1px solid #334155' }}>
+            <span style={{ fontSize: '0.75rem', color: '#94a3b8', fontWeight: 600, paddingLeft: '4px' }}>En-tête :</span>
+            <button
+              type="button"
+              onClick={() => handleChangeHideHeader(false)}
+              style={{
+                padding: '5px 10px',
+                borderRadius: '6px',
+                border: 'none',
+                background: !hideHeader ? '#059669' : 'transparent',
+                color: !hideHeader ? '#fff' : '#94a3b8',
+                fontWeight: !hideHeader ? 700 : 500,
+                fontSize: '0.8rem',
+                cursor: 'pointer'
+              }}
+              title="Papier vierge : imprime l'en-tête complet du cabinet"
+            >
+              🏥 Avec en-tête
+            </button>
+            <button
+              type="button"
+              onClick={() => handleChangeHideHeader(true)}
+              style={{
+                padding: '5px 10px',
+                borderRadius: '6px',
+                border: 'none',
+                background: hideHeader ? '#d97706' : 'transparent',
+                color: hideHeader ? '#fff' : '#94a3b8',
+                fontWeight: hideHeader ? 700 : 500,
+                fontSize: '0.8rem',
+                cursor: 'pointer'
+              }}
+              title="Papier pré-imprimé : n'imprime pas l'en-tête logiciel et conserve la marge supérieure"
+            >
+              📄 Pré-imprimé
             </button>
           </div>
 

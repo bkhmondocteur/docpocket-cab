@@ -75,9 +75,10 @@ export function getPrescriptionSettings() {
       try { parsed = JSON.parse(globalRaw); } catch {}
     }
 
-    // Récupération prioritaire des choix explicites du médecin (taille de papier et format par défaut)
+    // Récupération prioritaire des choix explicites du médecin (taille de papier, en-tête et format par défaut)
     const explicitPaperSize = localStorage.getItem('docpocket_active_print_paper_size');
     const explicitDefaultFormat = localStorage.getItem('docpocket_default_print_format');
+    const explicitHideHeader = localStorage.getItem('docpocket_active_hide_header');
 
     // Charge également l'image modèle si sauvegardée séparément
     const templateImg = localStorage.getItem(getScopedKey('template_img')) || localStorage.getItem('docpocket_presc_template_img_global');
@@ -86,6 +87,7 @@ export function getPrescriptionSettings() {
       ...parsed,
       ...(explicitPaperSize ? { pageSize: explicitPaperSize } : {}),
       ...(explicitDefaultFormat ? { defaultFormat: explicitDefaultFormat } : {}),
+      ...(explicitHideHeader !== null ? { hideHeader: explicitHideHeader === 'true' } : {}),
       templateImage: templateImg || parsed.templateImage || null
     };
   } catch (e) {
@@ -113,6 +115,9 @@ export function savePrescriptionSettings(settings) {
     }
     if (updated.defaultFormat) {
       localStorage.setItem('docpocket_default_print_format', updated.defaultFormat);
+    }
+    if (typeof updated.hideHeader === 'boolean') {
+      localStorage.setItem('docpocket_active_hide_header', String(updated.hideHeader));
     }
 
     // Sauvegarde l'image modèle scannée séparément

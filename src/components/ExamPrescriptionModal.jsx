@@ -165,6 +165,7 @@ export default function ExamPrescriptionModal({
   const [notes, setNotes] = useState('');
   const [newExamInput, setNewExamInput] = useState('');
   const [paperFormat, setPaperFormat] = useState(() => getPrescriptionSettings().pageSize || 'A5');
+  const [hideHeader, setHideHeader] = useState(() => Boolean(getPrescriptionSettings().hideHeader));
   const [customBioList, setCustomBioList] = useState([]);
   const [customImgList, setCustomImgList] = useState([]);
   const [saving, setSaving] = useState(false);
@@ -198,6 +199,7 @@ export default function ExamPrescriptionModal({
       wasOpenRef.current = true;
       const s = getPrescriptionSettings();
       setPaperFormat(s.pageSize || 'A5');
+      setHideHeader(Boolean(s.hideHeader));
       setSearchQuery('');
       setSelectedCategory('all');
       setNewExamInput('');
@@ -428,6 +430,13 @@ export default function ExamPrescriptionModal({
     setPaperFormat(fmt);
     savePrescriptionSettings({ pageSize: fmt });
     localStorage.setItem('docpocket_active_print_paper_size', fmt);
+  };
+
+  // Changement de mode en-tête (papier vierge vs papier pré-imprimé)
+  const handleChangeHeaderMode = (nextHide) => {
+    const flag = Boolean(nextHide);
+    setHideHeader(flag);
+    savePrescriptionSettings({ hideHeader: flag });
   };
 
   const getSelectedApciLabel = () => {
@@ -707,6 +716,44 @@ export default function ExamPrescriptionModal({
                   title="Format A4 (210 x 297 mm) - Sauvegarde automatique"
                 >
                   📄 A4
+                </button>
+              </div>
+
+              {/* Bascule Avec En-tête (papier vierge) / Sans En-tête (papier pré-imprimé) */}
+              <div style={{ display: 'flex', background: '#1e293b', padding: '3px', borderRadius: '8px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
+                <button
+                  type="button"
+                  onClick={() => handleChangeHeaderMode(false)}
+                  style={{
+                    padding: '5px 9px',
+                    borderRadius: '6px',
+                    border: 'none',
+                    background: !hideHeader ? '#059669' : 'transparent',
+                    color: !hideHeader ? '#fff' : '#94a3b8',
+                    fontWeight: !hideHeader ? 700 : 500,
+                    fontSize: '0.78rem',
+                    cursor: 'pointer'
+                  }}
+                  title="Papier vierge : imprime l'en-tête du cabinet"
+                >
+                  🏥 Avec en-tête
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleChangeHeaderMode(true)}
+                  style={{
+                    padding: '5px 9px',
+                    borderRadius: '6px',
+                    border: 'none',
+                    background: hideHeader ? '#d97706' : 'transparent',
+                    color: hideHeader ? '#fff' : '#94a3b8',
+                    fontWeight: hideHeader ? 700 : 500,
+                    fontSize: '0.78rem',
+                    cursor: 'pointer'
+                  }}
+                  title="Papier pré-imprimé : masque l'en-tête logiciel et conserve la marge haute"
+                >
+                  📄 Pré-imprimé
                 </button>
               </div>
 
@@ -1413,14 +1460,16 @@ export default function ExamPrescriptionModal({
                         generatePrescriptionReport(
                           patient || { nom: 'Patient', prenom: '' },
                           res.prescription,
-                          priseEnCharge
+                          priseEnCharge,
+                          { ...getPrescriptionSettings(), pageSize: paperFormat, hideHeader }
                         );
                       } catch (err) {
                         console.warn("Erreur sauvegarde auto avant impression:", err);
                         generatePrescriptionReport(
                           patient || { nom: 'Patient', prenom: '' },
                           buildPrescriptionObject(),
-                          priseEnCharge
+                          priseEnCharge,
+                          { ...getPrescriptionSettings(), pageSize: paperFormat, hideHeader }
                         );
                       } finally {
                         setSaving(false);
@@ -1458,7 +1507,12 @@ export default function ExamPrescriptionModal({
       {showPrintPreview && (
         <PrintPreviewModal
           isOpen={showPrintPreview}
-          onClose={() => setShowPrintPreview(false)}
+          onClose={() => {
+            setShowPrintPreview(false);
+            const s = getPrescriptionSettings();
+            setPaperFormat(s.pageSize || 'A5');
+            setHideHeader(Boolean(s.hideHeader));
+          }}
           title={isBio ? "Demande d'Analyses Biologiques" : "Demande d'Imagerie Médicale"}
           patient={patient || { nom: 'Patient', prenom: '' }}
           prescription={previewPrescription || prescObjForPreview}

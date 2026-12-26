@@ -6,7 +6,7 @@
 // Compatible carnet A5 pré-imprimé ou pleine page A4.
 
 import { getActivePractitioner } from './practitionerService';
-import { getPrescriptionSettings } from './prescriptionSettingsService';
+import { getPrescriptionSettings, savePrescriptionSettings } from './prescriptionSettingsService';
 
 function numberToFrenchWords(n) {
   const num = parseInt(n, 10);
@@ -327,6 +327,10 @@ export function buildMedicalRestCertificateHtml(patient, consultation, customSet
       <span style="background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid #22c55e; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 700;">
         ${reposJours} Jour(s)
       </span>
+      <select id="certHeaderModeSelect" onchange="changerModeEnteteCertif(this.value === 'without_header')" style="padding: 4px 8px; border-radius: 6px; background: #0f172a; color: ${settings.hideHeader ? '#fbbf24' : '#34d399'}; border: 1px solid ${settings.hideHeader ? '#d97706' : '#059669'}; font-size: 11px; font-weight: 700; cursor: pointer;">
+        <option value="with_header" ${!settings.hideHeader ? 'selected' : ''}>🏥 Avec en-tête (Papier vierge)</option>
+        <option value="without_header" ${settings.hideHeader ? 'selected' : ''}>📄 Sans en-tête (Papier pré-imprimé)</option>
+      </select>
     </div>
 
     <div>
@@ -393,6 +397,23 @@ export function buildMedicalRestCertificateHtml(patient, consultation, customSet
   </div>
 
   <script>
+    window.__certPatient = ${JSON.stringify(patient)};
+    window.__certConsultation = ${JSON.stringify(consultation)};
+    window.__certSettings = ${JSON.stringify(settings)};
+
+    function changerModeEnteteCertif(sansEntete) {
+      const flag = Boolean(sansEntete);
+      try { localStorage.setItem('docpocket_active_hide_header', String(flag)); } catch {}
+      if (window.opener && window.opener.savePrescriptionSettings) {
+        window.opener.savePrescriptionSettings({ hideHeader: flag });
+      }
+      if (window.opener && window.opener.generateMedicalRestCertificate) {
+        const s = { ...(window.__certSettings || {}), hideHeader: flag };
+        window.opener.generateMedicalRestCertificate(window.__certPatient, window.__certConsultation, s);
+      }
+      window.close();
+    }
+
     function envoyerEmail() {
       const email = "${patient.email || ''}";
       const subject = encodeURIComponent("Certificat Médical de Repos - ${patient.nom} ${patient.prenom}");
@@ -423,4 +444,9 @@ export function generateMedicalRestCertificate(patient, consultation, customSett
   printWindow.document.open();
   printWindow.document.write(htmlContent);
   printWindow.document.close();
+}
+
+if (typeof window !== 'undefined') {
+  window.generateMedicalRestCertificate = generateMedicalRestCertificate;
+  window.savePrescriptionSettings = savePrescriptionSettings;
 }

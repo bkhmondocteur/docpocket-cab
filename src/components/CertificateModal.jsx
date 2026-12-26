@@ -7,6 +7,7 @@ import {
   formatFrenchDate
 } from '../services/medicalCertificateService';
 import { saveCertificate } from '../services/patientStorage';
+import { getPrescriptionSettings, savePrescriptionSettings } from '../services/prescriptionSettingsService';
 import TemplateLayoutEditorModal from './TemplateLayoutEditorModal';
 
 export default function CertificateModal({
@@ -25,6 +26,13 @@ export default function CertificateModal({
   const [isSaving, setIsSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [showLayoutEditor, setShowLayoutEditor] = useState(false);
+  const [hideHeader, setHideHeader] = useState(() => Boolean(getPrescriptionSettings().hideHeader));
+
+  const handleToggleHeaderMode = (nextHide) => {
+    const flag = Boolean(nextHide);
+    setHideHeader(flag);
+    savePrescriptionSettings({ hideHeader: flag });
+  };
 
   // Form parameters
   const [formData, setFormData] = useState({
@@ -150,6 +158,10 @@ export default function CertificateModal({
     const cin = patient?.cin ? `CIN : ${patient.cin}` : (patient?.passport ? `Passeport : ${patient.passport}` : '');
     const age = patient?.age ? `${patient.age} ans` : (patient?.birthdate ? `Né(e) le : ${formatFrenchDate(patient.birthdate)}` : '');
     const todayStr = formatFrenchDate(new Date().toISOString().slice(0, 10));
+    const prescSettings = getPrescriptionSettings();
+    const usePreprintedMode = hideHeader;
+    const isA5 = (prescSettings.pageSize || 'A5') === 'A5';
+    const topSpacerMm = prescSettings.headerTopMargin || (isA5 ? 38 : 42);
 
     const htmlContent = `
       <!DOCTYPE html>
@@ -159,7 +171,7 @@ export default function CertificateModal({
         <title>${currentTemplate.title} - ${patientName}</title>
         <style>
           @page {
-            size: A5 portrait;
+            size: ${isA5 ? 'A5' : 'A4'} portrait;
             margin: 12mm 14mm;
           }
           @media print {
@@ -272,6 +284,9 @@ export default function CertificateModal({
         </style>
       </head>
       <body>
+        ${usePreprintedMode ? `
+        <div style="height: ${topSpacerMm}mm;"></div>
+        ` : `
         <div class="header">
           <div>
             <div class="doc-name">${doctorInfo.nom}</div>
@@ -284,6 +299,7 @@ export default function CertificateModal({
             <div>${doctorInfo.email}</div>
           </div>
         </div>
+        `}
 
         <div class="cert-title-box">
           <span class="cert-title">${currentTemplate.title}</span>
@@ -766,12 +782,48 @@ export default function CertificateModal({
           gap: '12px',
           zIndex: 10
         }}>
-          <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
             {savedSuccess && (
               <span style={{ color: '#4ade80', fontSize: '0.88rem', fontWeight: 700 }}>
                 ✓ Enregistré dans le dossier patient !
               </span>
             )}
+            <div style={{ display: 'flex', background: '#1e293b', padding: '3px', borderRadius: '8px', border: '1px solid #334155' }}>
+              <button
+                type="button"
+                onClick={() => handleToggleHeaderMode(false)}
+                style={{
+                  padding: '5px 10px',
+                  borderRadius: '6px',
+                  border: 'none',
+                  background: !hideHeader ? '#059669' : 'transparent',
+                  color: !hideHeader ? '#fff' : '#94a3b8',
+                  fontWeight: !hideHeader ? 700 : 500,
+                  fontSize: '0.78rem',
+                  cursor: 'pointer'
+                }}
+                title="Papier vierge : imprime l'en-tête du cabinet"
+              >
+                🏥 Avec en-tête
+              </button>
+              <button
+                type="button"
+                onClick={() => handleToggleHeaderMode(true)}
+                style={{
+                  padding: '5px 10px',
+                  borderRadius: '6px',
+                  border: 'none',
+                  background: hideHeader ? '#d97706' : 'transparent',
+                  color: hideHeader ? '#fff' : '#94a3b8',
+                  fontWeight: hideHeader ? 700 : 500,
+                  fontSize: '0.78rem',
+                  cursor: 'pointer'
+                }}
+                title="Papier pré-imprimé : masque l'en-tête logiciel et laisse l'espace supérieur"
+              >
+                📄 Sans en-tête (Pré-imprimé)
+              </button>
+            </div>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <button

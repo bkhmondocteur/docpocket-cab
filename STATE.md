@@ -5,6 +5,8 @@ Maintien, tests terrain et évolutions modulaires de DocPocket Cab avec contexte
 
 ## État Déployé & Vérifié (26/12/2026)
 - **PWA Live :** `https://bkhmondocteur.github.io/docpocket-cab/` (synchronisé avec `main` et `gh-pages`).
+- **Impression Avec / Sans En-tête (Papier vierge vs Pré-imprimé A5/A4) :**
+  - Sélecteur direct **Avec en-tête / Pré-imprimé** ajouté dans `PrintPreviewModal.jsx`, `ExamPrescriptionModal.jsx`, `PrescriptionView.jsx`, `CertificateModal.jsx` et les barres d'impression `prescriptionReportGenerator.js` / `certificateReportGenerator.js` avec persistance (`docpocket_active_hide_header`).
 - **Ordonnances Médicaments, Biologie & Imagerie (0 doublon + CNAM/Consignes) :**
   - Persistance idempotente (`src/services/prescriptionPersistenceHelper.js`) sur `ExamPrescriptionModal.jsx` & `PrescriptionView.jsx` : 1 seul enregistrement même après 100 aperçus/impressions, mise à jour in-situ sur modification, correction du bug `loadPatientConsultations` dans `ConsultationView.jsx`.
   - Demandes bio/imagerie enrichies : sélection multi-types d'examens (`examTypes`), Renseignement clinique, Consignes, et prise en charge (`normale`, `cnam_mo`, `cnam_apci`) imprimées via `prescriptionReportGenerator.js` et affichées via `PatientDetail.jsx`.

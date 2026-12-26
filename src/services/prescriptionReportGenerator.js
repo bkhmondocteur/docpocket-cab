@@ -1,5 +1,5 @@
 import { APCI_LIST } from '../constants/medicalConstants';
-import { getPrescriptionSettings } from './prescriptionSettingsService';
+import { getPrescriptionSettings, savePrescriptionSettings } from './prescriptionSettingsService';
 import { getActivePractitioner } from './practitionerService';
 import { normalizePriseEnCharge } from './prescriptionPersistenceHelper';
 
@@ -669,6 +669,12 @@ export function buildPrescriptionHtml(patient, prescription, chosenFormat = null
         <option value="A4" ${!isA5 ? 'selected' : ''}>📄 Format A4 (210×297 mm)</option>
       </select>
 
+      <!-- Sélecteur Avec en-tête (papier vierge) / Sans en-tête (papier pré-imprimé) -->
+      <select id="headerModeSelect" onchange="changerModeEntete(this.value === 'without_header')" style="padding: 4px 8px; border-radius: 6px; background: #0f172a; color: ${settings.hideHeader ? '#fbbf24' : '#34d399'}; border: 1px solid ${settings.hideHeader ? '#d97706' : '#059669'}; font-size: 11px; font-weight: 700; cursor: pointer;">
+        <option value="with_header" ${!settings.hideHeader ? 'selected' : ''}>🏥 Avec en-tête (Papier vierge)</option>
+        <option value="without_header" ${settings.hideHeader ? 'selected' : ''}>📄 Sans en-tête (Papier pré-imprimé)</option>
+      </select>
+
       <!-- Contrôles d'ajustement dynamique de taille de police / 1 page -->
       <div style="display: inline-flex; align-items: center; gap: 4px; background: #0f172a; padding: 2px 8px; border-radius: 6px; border: 1px solid #334155;">
         <span style="font-size: 11px; color: #94a3b8; font-weight: 600;">Police :</span>
@@ -868,8 +874,25 @@ export function buildPrescriptionHtml(patient, prescription, chosenFormat = null
     }
 
     function changerFormatPapier(nouveauFormatPapier) {
+      try { localStorage.setItem('docpocket_active_print_paper_size', nouveauFormatPapier); } catch {}
+      if (window.opener && window.opener.savePrescriptionSettings) {
+        window.opener.savePrescriptionSettings({ pageSize: nouveauFormatPapier });
+      }
       if (window.opener && window.opener.generatePrescriptionReport) {
         const s = { ...(window.__prescriptionSettings || {}), pageSize: nouveauFormatPapier };
+        window.opener.generatePrescriptionReport(window.__patient, window.__prescription, null, s);
+      }
+      window.close();
+    }
+
+    function changerModeEntete(sansEntete) {
+      const flag = Boolean(sansEntete);
+      try { localStorage.setItem('docpocket_active_hide_header', String(flag)); } catch {}
+      if (window.opener && window.opener.savePrescriptionSettings) {
+        window.opener.savePrescriptionSettings({ hideHeader: flag });
+      }
+      if (window.opener && window.opener.generatePrescriptionReport) {
+        const s = { ...(window.__prescriptionSettings || {}), hideHeader: flag };
         window.opener.generatePrescriptionReport(window.__patient, window.__prescription, null, s);
       }
       window.close();
@@ -909,4 +932,9 @@ export function generatePrescriptionReport(patient, prescription, chosenFormat =
   printWindow.document.open();
   printWindow.document.write(htmlContent);
   printWindow.document.close();
+}
+
+if (typeof window !== 'undefined') {
+  window.generatePrescriptionReport = generatePrescriptionReport;
+  window.savePrescriptionSettings = savePrescriptionSettings;
 }
